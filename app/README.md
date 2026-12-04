@@ -1,4 +1,4 @@
-# Auto Hierarchical Sorter v3.5.1
+# Auto Hierarchical Sorter v3.5.3
 
-## Release Notes (v3.5.1 — Documentation & Developer Maintainability)
-- **Complete JSDoc & Architecture Documentation:** Added module-level architecture headers, `browser.storage.local` schema contracts (`activityLog`, `lastIssue`, `lastDryRunPlan`, `lastFilterCandidates`, `lastUndoJournal`), runtime message-bus specifications, and inline rationale comments across `background.js`, `dashboard.js`, `options.js`, `popup.js`, and `help.js` with zero functional regressions from v3.5.0.
+## Release Notes (v3.5.3)
+- **One-Click Copy for Complementary Filter Rules:** Added a **Copy msgFilterRules.dat Snippet** button alongside the download and JSON export controls in `dashboard.html` with clipboard fallback support and visual confirmation (`Copied!`).
