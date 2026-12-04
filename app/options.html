@@ -169,13 +169,13 @@
 <body>
   <div class="container">
     <div class="header-row">
-      <h1>Auto Hierarchical Sorter — Settings (v3.4.0)</h1>
+      <h1>Auto Hierarchical Sorter — Settings (v3.5.0)</h1>
       <div class="btn-group">
         <button id="dashboardBtn">Preview, Filter Exporter &amp; Log</button>
         <button id="helpBtn">User Guide &amp; Help</button>
       </div>
     </div>
-    <p class="subtitle">Configure clustering thresholds, settle delay &amp; quiet hours, active-mail guards, year splitting, and self-learning brand aliases.</p>
+    <p class="subtitle">Configure clustering thresholds, startup catch-up &amp; quiet hours, active-mail guards, year splitting, and self-learning brand aliases.</p>
 
     <div class="card">
       <h2>1. Clustering Thresholds, Year Splitting &amp; Performance</h2>
@@ -276,18 +276,26 @@
     </div>
 
     <div class="card">
-      <h2>4. Per-Account Automatic Incoming Mail Sorting, Settle Delay &amp; Quiet Hours</h2>
+      <h2>4. Per-Account Automatic Sorting, Startup Catch-Up, Settle Delay &amp; Quiet Hours</h2>
       <div class="checkbox-row">
         <input type="checkbox" id="autoSortIncoming" />
         <div>
           <label for="autoSortIncoming">Enable Automatic Sorting When New Mail Arrives</label>
-          <small>Select which accounts should auto-sort incoming Inbox mail below (if none are checked, all accounts are eligible when enabled).</small>
+          <small>Select which accounts should auto-sort Inbox mail below (if none are checked, all mail accounts are eligible when enabled).</small>
+        </div>
+      </div>
+
+      <div class="checkbox-row">
+        <input type="checkbox" id="startupCatchUpSort" />
+        <div>
+          <label for="startupCatchUpSort">Run Startup Catch-Up Sort on Thunderbird Launch</label>
+          <small>Queues the Inbox of eligible accounts when Thunderbird starts so mail fetched at launch (or left from a prior session) is sorted cleanly after the settle delay (and respects Quiet Hours &amp; Active Mail Guards).</small>
         </div>
       </div>
 
       <div class="grid-2" style="margin-top: 12px; margin-bottom: 12px;">
         <div class="field">
-          <label for="settleDelaySeconds">Settle Delay After New Mail Arrives (Seconds)</label>
+          <label for="settleDelaySeconds">Settle Delay After New Mail / Launch (Seconds)</label>
           <input type="number" id="settleDelaySeconds" min="0" max="3600" />
           <small>Waits for mail fetches across accounts to settle before sorting (resets if more mail arrives; default: 20s).</small>
         </div>
@@ -301,7 +309,7 @@
             <span>to</span>
             <input type="time" id="quietHoursEnd" />
           </div>
-          <small>Defers automatic incoming sorting during active work hours; queued Inboxes sort automatically when quiet hours end.</small>
+          <small>Defers automatic incoming &amp; startup sorting during active work hours; queued Inboxes sort automatically when quiet hours end.</small>
         </div>
       </div>
 

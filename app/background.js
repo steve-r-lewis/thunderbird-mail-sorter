@@ -1,11 +1,10 @@
 // ============================================================================
-// Auto Hierarchical Sorter v3.4.0
-// Additions in v3.4.0:
-//   - Centralised reportIssue(level, target, message, err) recording structured
-//     Error and Warning entries to activityLog + lastIssue alert state
-//   - Partial-chunk failure accounting in moveMessagesInChunks() so failed
-//     chunks never fail silently
-//   - CLEAR_LAST_ISSUE message handler for popup & dashboard alert banners
+// Auto Hierarchical Sorter v3.5.0
+// Additions in v3.5.0:
+//   - Optional Startup Catch-Up Sort (startupCatchUpSort): on extension/Thunderbird
+//     launch, queues the Inbox of eligible accounts through the standard settle
+//     delay & quiet-hours scheduler so mail downloaded at startup or left from a
+//     previous session is sorted cleanly without blocking launch
 // ============================================================================
 
 const DEFAULT_SETTINGS = {
@@ -22,6 +21,7 @@ const DEFAULT_SETTINGS = {
   enableSubjectSplit: true,
   autoLearnOnMerge: true,
   autoSortIncoming: false,
+  startupCatchUpSort: false,
   settleDelaySeconds: 20,
   quietHoursEnabled: false,
   quietHoursStart: "09:00",
@@ -87,6 +87,7 @@ let RUNTIME = buildRuntimeConfig(DEFAULT_SETTINGS);
 let markedSourceFolder = null;
 let isRunning = false;
 let progressText = "";
+let startupCatchUpTriggered = false;
 
 const pendingInboxFolders = new Map();
 let settleTimerId = null;
@@ -123,7 +124,6 @@ async function appendActivityLog(action, target, summary) {
   await browser.storage.local.set({ activityLog: log.slice(0, 75) });
 }
 
-// Centralised Error & Warning reporting helper for UI banners and activity log
 async function reportIssue(level, target, detail, err = null) {
   const errMsg = err && err.message ? err.message : (err ? String(err) : "");
   const fullSummary = errMsg ? `${detail} (${errMsg})` : detail;
@@ -187,7 +187,7 @@ function clearSettleTimer() {
   pendingReason = "";
 }
 
-function schedulePendingInboxFlush() {
+function schedulePendingInboxFlush(customReasonPrefix = null) {
   if (pendingInboxFolders.size === 0) {
     clearSettleTimer();
     updateBadgeState();
@@ -206,6 +206,8 @@ function schedulePendingInboxFlush() {
     const quietMs = msUntilQuietHoursEnd(now);
     delayMs = Math.max(delayMs, quietMs);
     pendingReason = `Quiet hours (${RUNTIME.quietHoursStart}–${RUNTIME.quietHoursEnd})`;
+  } else if (customReasonPrefix) {
+    pendingReason = `${customReasonPrefix} (${RUNTIME.settleDelaySeconds}s)`;
   } else {
     pendingReason = `Settling (${RUNTIME.settleDelaySeconds}s)`;
   }
@@ -249,11 +251,41 @@ async function flushPendingInboxQueue(ignoreQuietHours = false) {
   }
 }
 
+async function queueStartupCatchUpSort() {
+  if (startupCatchUpTriggered) return;
+  startupCatchUpTriggered = true;
+
+  if (!RUNTIME.startupCatchUpSort) return;
+
+  try {
+    const accounts = await browser.accounts.list(true);
+    const mailAccounts = accounts.filter((a) => a.type !== "none");
+    let queuedCount = 0;
+
+    for (const acc of mailAccounts) {
+      if (RUNTIME.autoSortAccountIds.size > 0 && !RUNTIME.autoSortAccountIds.has(acc.id)) {
+        continue;
+      }
+      const inbox = await findAccountInbox(acc.id);
+      if (inbox && !isProtectedSpecialFolder(inbox)) {
+        pendingInboxFolders.set(inbox.path, inbox);
+        queuedCount++;
+      }
+    }
+
+    if (queuedCount > 0) {
+      console.log(`[AutoSorter] Startup catch-up queued ${queuedCount} Inbox(es) with ${RUNTIME.settleDelaySeconds}s settle delay.`);
+      schedulePendingInboxFlush("Startup catch-up");
+    }
+  } catch (err) {
+    await reportIssue("Error", "Startup Catch-Up", "Failed to enumerate accounts on launch", err);
+  }
+}
+
 function yieldToEventLoop() {
   return new Promise((resolve) => setTimeout(resolve, 15));
 }
 
-// Moves message IDs in bounded chunks and returns { movedCount, failedCount }
 async function moveMessagesInChunks(ids, destFolder, labelPrefix = "Moving") {
   if (!ids || ids.length === 0) return { movedCount: 0, failedCount: 0 };
   const chunkSize = RUNTIME.moveBatchSize || 250;
@@ -332,6 +364,7 @@ function buildRuntimeConfig(rawSettings) {
     enableSubjectSplit: Boolean(s.enableSubjectSplit),
     autoLearnOnMerge: Boolean(s.autoLearnOnMerge),
     autoSortIncoming: Boolean(s.autoSortIncoming),
+    startupCatchUpSort: Boolean(s.startupCatchUpSort),
     settleDelaySeconds: Number.isNaN(rawDelay) ? 20 : Math.max(0, Math.min(3600, rawDelay)),
     quietHoursEnabled: Boolean(s.quietHoursEnabled),
     quietHoursStart: s.quietHoursStart || "09:00",
@@ -355,6 +388,13 @@ async function openExtensionTab(pageName) {
     return;
   }
   await browser.tabs.create({ url });
+}
+
+async function initExtension() {
+  const stored = await browser.storage.local.get(DEFAULT_SETTINGS);
+  RUNTIME = buildRuntimeConfig(stored);
+  await rebuildContextMenus();
+  await queueStartupCatchUpSort();
 }
 
 async function reloadSettingsAndMenus() {
@@ -443,7 +483,7 @@ browser.storage.onChanged.addListener((changes, areaName) => {
   }
 });
 
-reloadSettingsAndMenus();
+initExtension();
 
 browser.runtime.onMessage.addListener(async (msg) => {
   if (msg.type === "GET_STATUS") {

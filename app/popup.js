@@ -29,7 +29,7 @@ async function refreshPopup() {
   if (state.inQuietHours) {
     scheduleEl.textContent = `Quiet hours active (${state.quietHoursWindow}) — auto-sort deferred.`;
   } else if (state.pendingCount > 0 && state.nextRunAt) {
-    scheduleEl.textContent = `Scheduled settle run at ${new Date(state.nextRunAt).toLocaleTimeString()}.`;
+    scheduleEl.textContent = `Scheduled run at ${new Date(state.nextRunAt).toLocaleTimeString()}.`;
   } else {
     scheduleEl.textContent = "";
   }

@@ -98,28 +98,36 @@
     <header>
       <div>
         <h1>Auto Hierarchical Sorter — User Guide &amp; Help</h1>
-        <span style="color: var(--muted); font-size: 13px;">Canonical email organisation, error reporting &amp; conflict-free filter synthesis</span>
+        <span style="color: var(--muted); font-size: 13px;">Canonical email organisation, startup catch-up, error reporting &amp; filter synthesis</span>
       </div>
       <div>
-        <span class="badge">v3.4.0</span>
+        <span class="badge">v3.5.0</span>
         <button id="openDashboardBtn" style="margin-left:8px;">Preview &amp; Filter Exporter</button>
         <button id="openSettingsBtn" style="margin-left:6px;">Open Settings</button>
       </div>
     </header>
 
     <section class="card">
-      <h2>1. Centralised Error &amp; Warning Reporting</h2>
+      <h2>1. Startup Catch-Up, Settle Delay &amp; Quiet-Hours Scheduling</h2>
       <ul>
-        <li><strong>Visible UI Alerts:</strong> Uncaught errors, partial move-chunk failures, or skipped folder deletions are recorded in <code>activityLog</code> and surfaced via alert banners in both the <strong>Toolbar Popup</strong> and the <strong>Preview, Filter Exporter &amp; Activity Log</strong> tab.</li>
-        <li><strong>Exact Failure Accounting:</strong> Chunked moves track succeeded vs. failed message counts so you can see immediately if a batch encountered a lock or permission error.</li>
+        <li><strong>Startup Catch-Up Sort:</strong> When enabled in Settings, Thunderbird queues the Inbox of eligible accounts on launch and runs a single settled sort pass after your configured settle delay—catching mail downloaded on startup or left unsorted when Thunderbird was closed.</li>
+        <li><strong>Debounced Settle Delay:</strong> Waits for multi-account mail fetches to finish settling (default: <code>20 seconds</code>) before sorting.</li>
+        <li><strong>Quiet-Hours Window:</strong> Defers automatic incoming and startup sorting during active work hours (or overnight windows) and flushes queued Inboxes automatically when quiet hours end—or immediately via <strong>Run Queued Inbox(es) Now</strong> in the toolbar popup.</li>
       </ul>
     </section>
 
     <section class="card">
-      <h2>2. Complementary Message Filter Exporter &amp; Scheduling</h2>
+      <h2>2. Centralised Error &amp; Warning Reporting</h2>
+      <ul>
+        <li><strong>Visible UI Alerts:</strong> Uncaught errors, partial move-chunk failures, or skipped folder deletions are recorded in <code>activityLog</code> and surfaced via alert banners in both the <strong>Toolbar Popup</strong> and the <strong>Preview, Filter Exporter &amp; Activity Log</strong> tab.</li>
+        <li><strong>Exact Batch Accounting:</strong> Chunked moves track succeeded vs. failed message counts so you can see immediately if a batch encountered a lock or permission error.</li>
+      </ul>
+    </section>
+
+    <section class="card">
+      <h2>3. Complementary Message Filter Exporter</h2>
       <ul>
         <li><strong>Non-Move Filter Export:</strong> Synthesizes <strong>Add Tag</strong> and <strong>Star Message</strong> rules from non-relay domains without duplicating folder moves.</li>
-        <li><strong>Settle Delay &amp; Quiet Hours:</strong> Debounces incoming mail bursts and defers automatic background sorting during configured quiet hours.</li>
       </ul>
       <div class="callout">
         <strong>POP3 Disk Housekeeping Tip:</strong> After moving thousands of messages out of a POP3 Inbox, right-click the account or choose <strong>File → Compact Folders</strong> in Thunderbird to reclaim disk space from the underlying <code>mbox</code> files.

@@ -12,6 +12,7 @@ const DEFAULT_SETTINGS = {
   enableSubjectSplit: true,
   autoLearnOnMerge: true,
   autoSortIncoming: false,
+  startupCatchUpSort: false,
   settleDelaySeconds: 20,
   quietHoursEnabled: false,
   quietHoursStart: "09:00",
@@ -102,6 +103,7 @@ async function populateForm(settings) {
   document.getElementById("enableSubjectSplit").checked = Boolean(settings.enableSubjectSplit);
   document.getElementById("autoLearnOnMerge").checked = Boolean(settings.autoLearnOnMerge);
   document.getElementById("autoSortIncoming").checked = Boolean(settings.autoSortIncoming);
+  document.getElementById("startupCatchUpSort").checked = Boolean(settings.startupCatchUpSort);
   document.getElementById("settleDelaySeconds").value = settings.settleDelaySeconds ?? 20;
   document.getElementById("quietHoursEnabled").checked = Boolean(settings.quietHoursEnabled);
   document.getElementById("quietHoursStart").value = settings.quietHoursStart || "09:00";
@@ -139,6 +141,7 @@ function readForm() {
     enableSubjectSplit: document.getElementById("enableSubjectSplit").checked,
     autoLearnOnMerge: document.getElementById("autoLearnOnMerge").checked,
     autoSortIncoming: document.getElementById("autoSortIncoming").checked,
+    startupCatchUpSort: document.getElementById("startupCatchUpSort").checked,
     settleDelaySeconds: Number.isNaN(rawDelay) ? 20 : Math.max(0, Math.min(3600, rawDelay)),
     quietHoursEnabled: document.getElementById("quietHoursEnabled").checked,
     quietHoursStart: document.getElementById("quietHoursStart").value || "09:00",
