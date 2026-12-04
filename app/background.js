@@ -470,6 +470,7 @@ async function moveMessagesInChunks(ids, destFolder, labelPrefix = "Moving") {
       await browser.messages.move(chunk, destFolder);
       movedCount += chunk.length;
     } catch (err) {
+      console.warn(`[AutoSorter][DEBUG] Batch move of ${chunk.length} msgs to ${destFolder.path} failed; retrying one-by-one`, err);
       // If a batch fails (e.g. one stale MessageHeader.id in the chunk), retry valid IDs one-by-one
       for (const singleId of chunk) {
         try {
@@ -1952,7 +1953,12 @@ async function getAllMessagesInFolder(folder) {
   messages.push(...page.messages);
   let pageCount = 1;
   while (page.id) {
-    page = await browser.messages.continueList(page.id);
+    try {
+      page = await browser.messages.continueList(page.id);
+    } catch (listErr) {
+      console.error(`[AutoSorter][DEBUG] continueList failed in ${folder.path} after ${messages.length} messages (page ${pageCount + 1})`, listErr);
+      throw listErr;
+    }
     messages.push(...page.messages);
     pageCount += 1;
     if (pageCount % 10 === 0) {
@@ -2006,6 +2012,7 @@ async function getOrCreateChildFolder(parentFolder, targetName, isDryRun, create
     );
     if (found) return found;
 
+    console.error(`[AutoSorter][DEBUG] folders.create failed for "${safeName}" (raw "${targetName}") under ${parentFolder.path}`, createErr);
     if (parentFolder.id) {
       return await browser.folders.create(parentFolder, safeName);
     }
@@ -2035,6 +2042,7 @@ async function runHierarchicalSort(targetRootFolder, options = {}) {
   const dryRunEntries = [];
 
   try {
+    currentStage = `Collecting folder subtree of ${targetRootFolder.path}`;
     const subtreeFolders = await collectSafeSubtree(targetRootFolder);
     const existingFolderBySkel = new Map();
 
@@ -2214,6 +2222,7 @@ async function runHierarchicalSort(targetRootFolder, options = {}) {
         localGroups.get(localPart).push(msg);
       }
 
+      currentStage = `Pass 1B listing subfolders of ${domainFolder.path}`;
       const existingChildren = domainFolder.isDryRunPlaceholder
         ? []
         : await browser.folders.getSubFolders(domainFolder, false);
@@ -2225,6 +2234,7 @@ async function runHierarchicalSort(targetRootFolder, options = {}) {
         );
 
         if (existingLocalFolder || (hasMultipleLocals && localMsgs.length >= RUNTIME.minLocalPartCount)) {
+          currentStage = `Pass 1B creating/opening folder "${localName}" under ${domainFolder.path}`;
           const localFolder = existingLocalFolder
             || await getOrCreateChildFolder(domainFolder, localName, isDryRun, createdPathsSet);
 
@@ -2310,6 +2320,7 @@ async function runHierarchicalSort(targetRootFolder, options = {}) {
           const remainingIds = msgIds.filter((id) => !movedInPass2.has(id));
           if (remainingIds.length < RUNTIME.minSubjectCount) continue;
 
+          currentStage = `Pass 2 creating/opening topic folder "${topic}" under ${folder.path}`;
           const topicSubfolder = await getOrCreateChildFolder(folder, topic, isDryRun, createdPathsSet);
           foldersForSubjectPass.set(topicSubfolder.path, topicSubfolder);
 
@@ -2323,6 +2334,7 @@ async function runHierarchicalSort(targetRootFolder, options = {}) {
               sampleSubjects: remainingIds.slice(0, 3).map((id) => msgById.get(id)?.subject || "(No Subject)")
             });
           } else if (!topicSubfolder.isDryRunPlaceholder) {
+            currentStage = `Pass 2 moving ${remainingIds.length} messages to ${topicSubfolder.path}`;
             const res = await moveMessagesInChunks(remainingIds, topicSubfolder, "Sorting");
             totalMovedCount += res.movedCount;
             totalFailedCount += res.failedCount;
@@ -2355,6 +2367,7 @@ async function runHierarchicalSort(targetRootFolder, options = {}) {
         if (currentDepth >= RUNTIME.maxFolderDepth) continue;
         if (/^20\d{2}$/.test(folder.name)) continue;
 
+        currentStage = `Pass 3 listing messages in ${folder.path}`;
         const folderMessages = (await getAllMessagesInFolder(folder)).filter(passesActiveMailGuards);
         if (folderMessages.length < RUNTIME.yearSplitThreshold) continue;
 
@@ -2368,6 +2381,7 @@ async function runHierarchicalSort(targetRootFolder, options = {}) {
 
         if (byYear.size > 1) {
           for (const [yr, yrMsgs] of byYear.entries()) {
+            currentStage = `Pass 3 creating/opening year folder "${yr}" under ${folder.path}`;
             const yrFolder = await getOrCreateChildFolder(folder, yr, isDryRun, createdPathsSet);
 
             if (isDryRun) {
@@ -2380,6 +2394,7 @@ async function runHierarchicalSort(targetRootFolder, options = {}) {
                 sampleSubjects: yrMsgs.slice(0, 3).map((m) => m.subject || "(No Subject)")
               });
             } else if (!yrFolder.isDryRunPlaceholder) {
+              currentStage = `Pass 3 moving ${yrMsgs.length} messages to ${yrFolder.path}`;
               const res = await moveMessagesInChunks(yrMsgs.map((m) => m.id), yrFolder, "Year-splitting");
               totalMovedCount += res.movedCount;
               totalFailedCount += res.failedCount;
@@ -2399,6 +2414,7 @@ async function runHierarchicalSort(targetRootFolder, options = {}) {
       }
     }
 
+    currentStage = `Saving ${filterCandidates.length} filter candidates`;
     await browser.storage.local.set({
       lastFilterCandidates: {
         timestamp: Date.now(),
@@ -2461,6 +2477,14 @@ async function runHierarchicalSort(targetRootFolder, options = {}) {
         ` (${skippedGuardCount} skipped by guards)`
       );
     }
+  } catch (err) {
+    // Surface WHERE the failure happened: Thunderbird's generic "An unexpected error occurred"
+    // carries no context of its own.
+    console.error(`[AutoSorter][DEBUG] Sort of ${targetRootFolder.path} failed during stage: ${currentStage}`, err);
+    if (err && err.stack) console.error(`[AutoSorter][DEBUG] Stack:\n${err.stack}`);
+    const wrapped = new Error(`${err && err.message ? err.message : String(err)} [stage: ${currentStage}]`);
+    wrapped.cause = err;
+    throw wrapped;
   } finally {
     setStatusBadge(false);
   }
