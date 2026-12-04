@@ -2014,9 +2014,36 @@ async function getOrCreateChildFolder(parentFolder, targetName, isDryRun, create
 
     console.error(`[AutoSorter][DEBUG] folders.create failed for "${safeName}" (raw "${targetName}") under ${parentFolder.path}`, createErr);
     if (parentFolder.id) {
-      return await browser.folders.create(parentFolder, safeName);
+      try {
+        return await browser.folders.create(parentFolder, safeName);
+      } catch (_) {
+        // fall through and report the original error
+      }
     }
     throw createErr;
+  }
+}
+
+/**
+ * Like `getOrCreateChildFolder`, but never aborts the sort: if Thunderbird refuses to
+ * create the folder (e.g. a stale `<name>` / `<name>.msf` file already on disk, or a
+ * name the local mail store rejects), it records a Warning and returns `null` so the
+ * caller can leave those messages in the parent folder instead.
+ * @returns {Promise<Object|null>}
+ */
+async function tryGetOrCreateChildFolder(parentFolder, targetName, isDryRun, createdPathsSet) {
+  try {
+    return await getOrCreateChildFolder(parentFolder, targetName, isDryRun, createdPathsSet);
+  } catch (err) {
+    const safeName = sanitizeFolderSegment(targetName) || "Sorted";
+    if (createdPathsSet) createdPathsSet.delete(`${parentFolder.path}/${safeName}`);
+    await reportIssue(
+      "Warning",
+      parentFolder.path,
+      `Could not create subfolder "${safeName}"; its messages were left in the parent folder`,
+      err
+    );
+    return null;
   }
 }
 
@@ -2200,7 +2227,8 @@ async function runHierarchicalSort(targetRootFolder, options = {}) {
 
       currentStage = `Pass 1A creating/opening folder "${bucket.brandName}" under ${targetRootFolder.path}`;
       const domainFolder = bucket.existingFolder
-        || await getOrCreateChildFolder(targetRootFolder, bucket.brandName, isDryRun, createdPathsSet);
+        || await tryGetOrCreateChildFolder(targetRootFolder, bucket.brandName, isDryRun, createdPathsSet);
+      if (!domainFolder) continue;
 
       const domainDepth = getRelativeDepth(targetRootFolder, domainFolder);
       foldersForSubjectPass.set(domainFolder.path, domainFolder);
@@ -2236,7 +2264,11 @@ async function runHierarchicalSort(targetRootFolder, options = {}) {
         if (existingLocalFolder || (hasMultipleLocals && localMsgs.length >= RUNTIME.minLocalPartCount)) {
           currentStage = `Pass 1B creating/opening folder "${localName}" under ${domainFolder.path}`;
           const localFolder = existingLocalFolder
-            || await getOrCreateChildFolder(domainFolder, localName, isDryRun, createdPathsSet);
+            || await tryGetOrCreateChildFolder(domainFolder, localName, isDryRun, createdPathsSet);
+          if (!localFolder) {
+            ungroupedMsgs.push(...localMsgs);
+            continue;
+          }
 
           foldersForSubjectPass.set(localFolder.path, localFolder);
           for (const msg of localMsgs) queueMove(localFolder, msg);
@@ -2321,7 +2353,8 @@ async function runHierarchicalSort(targetRootFolder, options = {}) {
           if (remainingIds.length < RUNTIME.minSubjectCount) continue;
 
           currentStage = `Pass 2 creating/opening topic folder "${topic}" under ${folder.path}`;
-          const topicSubfolder = await getOrCreateChildFolder(folder, topic, isDryRun, createdPathsSet);
+          const topicSubfolder = await tryGetOrCreateChildFolder(folder, topic, isDryRun, createdPathsSet);
+          if (!topicSubfolder) continue;
           foldersForSubjectPass.set(topicSubfolder.path, topicSubfolder);
 
           if (isDryRun) {
@@ -2382,7 +2415,8 @@ async function runHierarchicalSort(targetRootFolder, options = {}) {
         if (byYear.size > 1) {
           for (const [yr, yrMsgs] of byYear.entries()) {
             currentStage = `Pass 3 creating/opening year folder "${yr}" under ${folder.path}`;
-            const yrFolder = await getOrCreateChildFolder(folder, yr, isDryRun, createdPathsSet);
+            const yrFolder = await tryGetOrCreateChildFolder(folder, yr, isDryRun, createdPathsSet);
+            if (!yrFolder) continue;
 
             if (isDryRun) {
               totalMovedCount += yrMsgs.length;
