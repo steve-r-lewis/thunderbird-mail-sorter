@@ -151,6 +151,48 @@ const MULTI_PART_TLDS = new Set([
 /** Corporate/service suffixes stripped when computing a canonical comparison skeleton. */
 const STRIP_DOMAIN_TOKENS = /(direct|online|group|mail|email|hq|app|uk|global|accounts|calendar)$/i;
 
+/**
+ * Always-on stop words for subject topics, applied on top of the user's own list
+ * (a saved user list would otherwise replace the defaults entirely). Common function
+ * words and generic newsletter verbs produced junk folders like "Been", "Its", "Over".
+ */
+const BUILTIN_TOPIC_STOP_WORDS = new Set((
+  "a about above after again against all also am an any are aren as at be because been before being " +
+  "below between both but by can cannot could did didn do does doesn doing don done down during each " +
+  "even ever every few first for from further get gets getting got had has have having he her here " +
+  "hers him his how i if in inside into is isn it its itself just last latest let lets like look " +
+  "looking made make makes many may me might more most much must my next no nor not now of off on " +
+  "once only or other our ours out over own per really same see seen she should since so some soon " +
+  "still such than that the their them then there these they thing things this those through to too " +
+  "under until up upon us very via want was wasn way we well were weren what when where which while " +
+  "who whom whose why will with within without won would yet you your yours big best great good top " +
+  "free live watch join coming behind beyond ready available please thanks thank click view inside " +
+  "need needs know new news day days week weeks month months year years time times ago today tomorrow " +
+  "issue issues edition digest volume vol weekly daily roundup recap"
+).split(" "));
+
+/** Thresholds that keep Pass 2 subject sub-folders meaningful. */
+const SUBJECT_SPLIT_RULES = {
+  /** A folder needs at least minSubjectCount x this many messages before it is split by subject. */
+  minFolderSizeFactor: 4,
+  /** A topic must cover at least this share of the folder (and at least minSubjectCount messages). */
+  minCoverage: 0.05,
+  /** A topic covering more than this share does not discriminate (e.g. "Weekly Progress" in Fitbit). */
+  maxCoverage: 0.6,
+  /** At most this many topic sub-folders are created per folder in one run. */
+  maxTopicsPerFolder: 6,
+  /** Single-word topics shorter than this are ignored ("Its", "Due", "Big"). */
+  minSingleWordLength: 4,
+  /** A word is dropped in favour of a phrase containing it that covers this share of the word's messages. */
+  phrasePreference: 0.8
+};
+
+/** Folder-creation resilience: retry delays, and the circuit breaker that pauses creation. */
+const FOLDER_CREATE_RETRY_DELAYS_MS = [300, 1500];
+const FOLDER_CREATE_FAILURE_LIMIT = 5;
+const FOLDER_CREATE_COOLDOWN_MS = 10000;
+const FOLDER_CREATE_MAX_TRIPS = 3;
+
 /** @type {ReturnType<typeof buildRuntimeConfig>} Active normalized runtime settings. */
 let RUNTIME = buildRuntimeConfig(DEFAULT_SETTINGS);
 /** @type {Object|null} Source folder marked for two-click remediation merge. */
@@ -454,7 +496,9 @@ function yieldToEventLoop() {
  * @returns {Promise<{ movedCount: number, failedCount: number }>}
  */
 async function moveMessagesInChunks(ids, destFolder, labelPrefix = "Moving") {
-  if (!ids || ids.length === 0) return { movedCount: 0, failedCount: 0 };
+  if (!ids || ids.length === 0) return { movedCount: 0, failedCount: 0, failedIds: new Set() };
+  const failedIds = new Set();
+  let firstFailure = null;
   const chunkSize = RUNTIME.moveBatchSize || 250;
   let movedCount = 0;
   let failedCount = 0;
@@ -478,12 +522,9 @@ async function moveMessagesInChunks(ids, destFolder, labelPrefix = "Moving") {
           movedCount += 1;
         } catch (singleErr) {
           failedCount += 1;
-          await reportIssue(
-            "Warning",
-            destFolder.path,
-            `Skipped message id ${singleId}`,
-            singleErr
-          );
+          failedIds.add(singleId);
+          if (!firstFailure) firstFailure = singleErr;
+          console.warn(`[AutoSorter][DEBUG] Could not move message id ${singleId} to ${destFolder.path}`, singleErr);
         }
       }
     }
@@ -492,7 +533,17 @@ async function moveMessagesInChunks(ids, destFolder, labelPrefix = "Moving") {
     }
   }
 
-  return { movedCount, failedCount };
+  if (failedCount > 0) {
+    // One summary per destination instead of one storage write per message.
+    await reportIssue(
+      "Warning",
+      destFolder.path,
+      `Skipped ${failedCount} of ${total} messages that could not be moved here (they stay in their original folder)`,
+      firstFailure
+    );
+  }
+
+  return { movedCount, failedCount, failedIds };
 }
 
 // ============================================================================
@@ -1711,7 +1762,7 @@ function parseAuthorAddress(author) {
 function isNoisyTopicToken(word) {
   const lower = word.toLowerCase();
   if (word.length < 3 || word.length > 26) return true;
-  if (RUNTIME.stopWords.has(lower)) return true;
+  if (RUNTIME.stopWords.has(lower) || BUILTIN_TOPIC_STOP_WORDS.has(lower)) return true;
   if (/[0-9$£€¥%]/.test(word)) return true;
   if (/^[0-9a-f]{5,}$/i.test(word)) return true;
   if (/^\d+(st|nd|rd|th)$/i.test(lower)) return true;
@@ -2001,76 +2052,242 @@ async function getOrCreateChildFolder(parentFolder, targetName, isDryRun, create
     };
   }
 
-  try {
-    return await browser.folders.create(parentRef, safeName);
-  } catch (createErr) {
-    // Re-check children in case the folder was created or already existed under a slightly different case,
-    // or retry with the full parentFolder object if MailFolderId was rejected.
-    const retryChildren = await browser.folders.getSubFolders(parentRef, false);
-    const found = retryChildren.find(
-      (f) => f.name.toLowerCase() === safeName.toLowerCase()
-    );
-    if (found) return found;
-
-    console.error(`[AutoSorter][DEBUG] folders.create failed for "${safeName}" (raw "${targetName}") under ${parentFolder.path}`, createErr);
-    if (parentFolder.id) {
+  let firstErr = null;
+  // Attempt 0 is immediate; each later attempt waits, re-checks whether the folder now
+  // exists (a create can fail after the folder was actually made), then tries again.
+  for (let attempt = 0; attempt <= FOLDER_CREATE_RETRY_DELAYS_MS.length; attempt++) {
+    if (attempt > 0) {
+      await new Promise((resolve) => setTimeout(resolve, FOLDER_CREATE_RETRY_DELAYS_MS[attempt - 1]));
       try {
-        return await browser.folders.create(parentFolder, safeName);
+        const retryChildren = await browser.folders.getSubFolders(parentRef, false);
+        const found = retryChildren.find((f) => f.name.toLowerCase() === safeName.toLowerCase());
+        if (found) return found;
       } catch (_) {
-        // fall through and report the original error
+        // ignore; fall through to another create attempt
       }
     }
-    throw createErr;
+    try {
+      // Alternate between MailFolderId and the full MailFolder object in case one form is rejected.
+      const ref = attempt % 2 === 1 && parentFolder.id ? parentFolder : parentRef;
+      return await browser.folders.create(ref, safeName);
+    } catch (createErr) {
+      if (!firstErr) firstErr = createErr;
+      console.warn(`[AutoSorter][DEBUG] folders.create attempt ${attempt + 1} failed for "${safeName}" (raw "${targetName}") under ${parentFolder.path}`, createErr);
+    }
+  }
+  throw firstErr;
+}
+
+/**
+ * Per-run folder-creation state: consecutive failures, circuit-breaker cool-down, and the
+ * list of folders that could not be created (reported once, at the end of the run).
+ */
+let folderCreateGuard = null;
+
+function resetFolderCreateGuard() {
+  folderCreateGuard = { streak: 0, trips: 0, blockedUntil: 0, disabled: false, failures: [], skippedWhileBlocked: 0 };
+}
+resetFolderCreateGuard();
+
+async function findExistingChild(parentFolder, safeName) {
+  if (parentFolder.isDryRunPlaceholder) return null;
+  try {
+    const children = await browser.folders.getSubFolders(parentFolder.id || parentFolder, false);
+    return children.find((f) => f.name.toLowerCase() === safeName.toLowerCase()) || null;
+  } catch (_) {
+    return null;
   }
 }
 
 /**
- * Like `getOrCreateChildFolder`, but never aborts the sort: if Thunderbird refuses to
- * create the folder (e.g. a stale `<name>` / `<name>.msf` file already on disk, or a
- * name the local mail store rejects), it records a Warning and returns `null` so the
- * caller can leave those messages in the parent folder instead.
+ * Like `getOrCreateChildFolder`, but never aborts the sort. If Thunderbird refuses to
+ * create the folder (after retries) it returns `null` and the caller leaves those messages
+ * where they are. After FOLDER_CREATE_FAILURE_LIMIT consecutive failures, creation pauses
+ * for a cool-down (doubling each time); after FOLDER_CREATE_MAX_TRIPS pauses it stops for
+ * the rest of the run. While paused, existing folders are still used.
  * @returns {Promise<Object|null>}
  */
-let folderCreateFailureStreak = 0;
-const FOLDER_CREATE_FAILURE_LIMIT = 5;
-
 async function tryGetOrCreateChildFolder(parentFolder, targetName, isDryRun, createdPathsSet) {
+  if (isDryRun) return getOrCreateChildFolder(parentFolder, targetName, isDryRun, createdPathsSet);
+
+  const guard = folderCreateGuard;
   const safeName = sanitizeFolderSegment(targetName) || "Sorted";
-  // Circuit breaker: once Thunderbird has refused several creations in a row it is
-  // refusing all of them; stop hammering it and only use folders that already exist.
-  if (!isDryRun && folderCreateFailureStreak >= FOLDER_CREATE_FAILURE_LIMIT) {
-    if (parentFolder.isDryRunPlaceholder) return null;
-    try {
-      const children = await browser.folders.getSubFolders(parentFolder.id || parentFolder, false);
-      return children.find((f) => f.name.toLowerCase() === safeName.toLowerCase()) || null;
-    } catch (_) {
-      return null;
-    }
+  if (guard.disabled || Date.now() < guard.blockedUntil) {
+    const existing = await findExistingChild(parentFolder, safeName);
+    if (!existing) guard.skippedWhileBlocked += 1;
+    return existing;
   }
+
   try {
     const folder = await getOrCreateChildFolder(parentFolder, targetName, isDryRun, createdPathsSet);
-    folderCreateFailureStreak = 0;
+    guard.streak = 0;
     return folder;
   } catch (err) {
-    folderCreateFailureStreak += 1;
     if (createdPathsSet) createdPathsSet.delete(`${parentFolder.path}/${safeName}`);
-    if (folderCreateFailureStreak === FOLDER_CREATE_FAILURE_LIMIT) {
-      await reportIssue(
-        "Error",
-        parentFolder.path,
-        `Thunderbird refused ${FOLDER_CREATE_FAILURE_LIMIT} folder creations in a row; no further new folders will be created this run (messages for existing folders are still sorted)`,
-        err
-      );
-      return null;
+    guard.streak += 1;
+    guard.failures.push({
+      path: `${parentFolder.path}/${safeName}`,
+      error: err && err.message ? err.message : String(err)
+    });
+    if (guard.streak >= FOLDER_CREATE_FAILURE_LIMIT) {
+      guard.trips += 1;
+      if (guard.trips >= FOLDER_CREATE_MAX_TRIPS) {
+        guard.disabled = true;
+        console.error(`[AutoSorter][DEBUG] Folder creation disabled for the rest of this run after ${guard.trips} cool-downs`);
+      } else {
+        const pause = FOLDER_CREATE_COOLDOWN_MS * 2 ** (guard.trips - 1);
+        guard.blockedUntil = Date.now() + pause;
+        // One more failure after the pause re-trips immediately; a success resets the streak.
+        guard.streak = FOLDER_CREATE_FAILURE_LIMIT - 1;
+        console.warn(`[AutoSorter][DEBUG] ${FOLDER_CREATE_FAILURE_LIMIT} folder creations failed in a row; pausing creation for ${pause / 1000}s`);
+      }
     }
-    await reportIssue(
-      "Warning",
-      parentFolder.path,
-      `Could not create subfolder "${safeName}"; its messages were left in the parent folder`,
-      err
-    );
     return null;
   }
+}
+
+/**
+ * Reports the run's folder-creation failures once (instead of per folder) and stores the
+ * full list as `lastFolderCreateFailures` for inspection.
+ * @returns {Promise<string>} Short suffix for the run summary ("" when nothing failed).
+ */
+async function reportFolderCreateFailures(rootPath) {
+  const guard = folderCreateGuard;
+  if (guard.failures.length === 0 && guard.skippedWhileBlocked === 0) return "";
+  await browser.storage.local.set({
+    lastFolderCreateFailures: {
+      timestamp: Date.now(),
+      rootPath,
+      disabled: guard.disabled,
+      skippedWhileBlocked: guard.skippedWhileBlocked,
+      failures: guard.failures.slice(0, 500)
+    }
+  });
+  const examples = guard.failures.slice(0, 8).map((f) => f.path).join(", ");
+  const detail =
+    `Thunderbird refused to create ${guard.failures.length} folder(s)` +
+    (guard.skippedWhileBlocked ? `; ${guard.skippedWhileBlocked} more were skipped while creation was paused` : "") +
+    (guard.disabled ? "; folder creation was stopped for the rest of the run" : "") +
+    `. Their messages were left where they were. Examples: ${examples}`;
+  await reportIssue(guard.disabled ? "Error" : "Warning", rootPath, detail, guard.failures[0] ? guard.failures[0].error : null);
+  return ` (${guard.failures.length + guard.skippedWhileBlocked} folders could not be created)`;
+}
+
+/**
+ * Persists the undo journal, capped to keep `storage.local` writes bounded.
+ */
+async function saveUndoJournal(targetRootFolder, undoMoves, createdPathsSet, partial) {
+  if (undoMoves.length === 0) return;
+  try {
+    // Cap stored undo entries at max(3,000, maxMessagesPerRun up to 5,000) so controlled passes remain undoable
+    const undoLimit = Math.min(5000, Math.max(3000, RUNTIME.maxMessagesPerRun || 3000));
+    await browser.storage.local.set({
+      lastUndoJournal: {
+        timestamp: Date.now(),
+        accountId: targetRootFolder.accountId,
+        rootPath: targetRootFolder.path,
+        partial: Boolean(partial),
+        moves: undoMoves.slice(0, undoLimit),
+        createdPaths: Array.from(createdPathsSet)
+      }
+    });
+  } catch (journalErr) {
+    await reportIssue("Warning", targetRootFolder.path, "Undo journal was too large to save", journalErr);
+  }
+}
+
+// ============================================================================
+// Pass 2 Topic Selection
+// ============================================================================
+
+/**
+ * Lower-case tokens of every folder name from the sort root down to `folder`.
+ * Topics repeating these ("Amazon" inside Amazon/, "Royal" inside Royalmail/) are dropped.
+ * @returns {string[]}
+ */
+function getPathContextTokens(rootFolder, folder) {
+  const tokens = new Set();
+  const names = [rootFolder.name || ""];
+  if (folder.path.startsWith(rootFolder.path + "/")) {
+    names.push(...folder.path.slice(rootFolder.path.length + 1).split("/"));
+  } else {
+    names.push(folder.name || "");
+  }
+  for (const name of names) {
+    const lower = name.toLowerCase();
+    tokens.add(lower.replace(/[^a-z0-9]/g, ""));
+    for (const t of lower.split(/[^a-z0-9]+/)) if (t.length >= 2) tokens.add(t);
+  }
+  tokens.delete("");
+  return Array.from(tokens);
+}
+
+function isContextWord(word, contextTokens) {
+  return contextTokens.some((t) => t === word || (word.length >= 4 && t.includes(word)));
+}
+
+/**
+ * Chooses the subject topics a folder should be split into.
+ * @param {Object[]} messages Messages in the folder (already guard-filtered).
+ * @param {string[]} contextTokens From `getPathContextTokens`.
+ * @returns {{ topic: string, ids: number[] }[]}
+ */
+function selectSubjectTopics(messages, contextTokens) {
+  const total = messages.length;
+  const topicIds = new Map();
+  const topicPosition = new Map(); // summed position in the subject, used to break ties
+
+  for (const msg of messages) {
+    const lowerSubject = (msg.subject || "").toLowerCase();
+    for (const topic of extractCandidateTopics(msg.subject)) {
+      const words = topic.toLowerCase().split(" ");
+      if (words.length === 1 && words[0].length < SUBJECT_SPLIT_RULES.minSingleWordLength) continue;
+      if (words.some((w) => isContextWord(w, contextTokens))) continue;
+      if (!topicIds.has(topic)) topicIds.set(topic, new Set());
+      topicIds.get(topic).add(msg.id);
+      const pos = lowerSubject.indexOf(words[0]);
+      topicPosition.set(topic, (topicPosition.get(topic) || 0) + (pos < 0 ? 999 : pos));
+    }
+  }
+
+  const minCount = Math.max(RUNTIME.minSubjectCount, Math.ceil(total * SUBJECT_SPLIT_RULES.minCoverage));
+  const maxCount = Math.floor(total * SUBJECT_SPLIT_RULES.maxCoverage);
+  const eligible = new Map(
+    Array.from(topicIds.entries()).filter(([, ids]) => ids.size >= minCount && ids.size <= maxCount)
+  );
+
+  // Prefer a phrase over its own words when the phrase covers most of the word's messages.
+  for (const [topic, ids] of Array.from(eligible.entries())) {
+    if (topic.includes(" ")) continue;
+    const lower = topic.toLowerCase();
+    for (const [phrase, phraseIds] of eligible.entries()) {
+      if (!phrase.includes(" ")) continue;
+      if (phrase.toLowerCase().split(" ").includes(lower) &&
+          phraseIds.size >= ids.size * SUBJECT_SPLIT_RULES.phrasePreference) {
+        eligible.delete(topic);
+        break;
+      }
+    }
+  }
+
+  // Most messages first; on a tie prefer phrases, then the one that appears earlier in subjects.
+  const avgPos = (t) => topicPosition.get(t) / topicIds.get(t).size;
+  const ranked = Array.from(eligible.entries()).sort(
+    (a, b) => b[1].size - a[1].size ||
+      (b[0].includes(" ") ? 1 : 0) - (a[0].includes(" ") ? 1 : 0) ||
+      avgPos(a[0]) - avgPos(b[0])
+  );
+
+  const claimed = new Set();
+  const selected = [];
+  for (const [topic, ids] of ranked) {
+    if (selected.length >= SUBJECT_SPLIT_RULES.maxTopicsPerFolder) break;
+    const remaining = Array.from(ids).filter((id) => !claimed.has(id));
+    if (remaining.length < minCount) continue;
+    remaining.forEach((id) => claimed.add(id));
+    selected.push({ topic, ids: remaining });
+  }
+  return selected;
 }
 
 // ============================================================================
@@ -2090,7 +2307,7 @@ async function runHierarchicalSort(targetRootFolder, options = {}) {
   let currentStage = `Scanning ${targetRootFolder.path}`;
   setStatusBadge(true, `Scanning ${targetRootFolder.name}...`);
 
-  folderCreateFailureStreak = 0;
+  resetFolderCreateGuard();
   const undoMoves = [];
   const createdPathsSet = new Set();
   const dryRunEntries = [];
@@ -2328,6 +2545,7 @@ async function runHierarchicalSort(targetRootFolder, options = {}) {
         totalMovedCount += res.movedCount;
         totalFailedCount += res.failedCount;
         for (const m of msgs) {
+          if (res.failedIds.has(m.id)) continue;
           undoMoves.push({
             id: m.id,
             fromPath: m.folder.path,
@@ -2341,78 +2559,65 @@ async function runHierarchicalSort(targetRootFolder, options = {}) {
     }
 
     // ------------------------------------------------------------------------
-    // PASS 2: Subject Phrase Sub-Clustering inside Active Leaf Folders
+    // PASS 2: Subject Topic Sub-Clustering inside Sender Folders
     // ------------------------------------------------------------------------
     if (RUNTIME.enableSubjectSplit) {
-      for (const folder of foldersForSubjectPass.values()) {
-        if (folder.isDryRunPlaceholder) continue;
+      // Snapshot the Pass 1 sender folders: the sort root is never split by subject, and
+      // topic folders created below are never re-split (iterating the live Map would visit them).
+      const subjectCandidates = Array.from(foldersForSubjectPass.values()).filter(
+        (f) => !f.isDryRunPlaceholder && f.path !== targetRootFolder.path
+      );
+      const minFolderSize = RUNTIME.minSubjectCount * SUBJECT_SPLIT_RULES.minFolderSizeFactor;
+
+      for (const folder of subjectCandidates) {
         const currentDepth = getRelativeDepth(targetRootFolder, folder);
         if (currentDepth >= RUNTIME.maxFolderDepth) continue;
 
         currentStage = `Pass 2 subject clustering in ${folder.path}`;
         let folderMessages = (await getAllMessagesInFolder(folder)).filter(passesActiveMailGuards);
-        if (folderMessages.length < RUNTIME.minSubjectCount) continue;
+        if (folderMessages.length < minFolderSize) continue;
         // Cap per-folder subject topic analysis to 2,500 messages to keep 10k+ folders fast
         if (folderMessages.length > 2500) {
           folderMessages = folderMessages.slice(0, 2500);
         }
 
-        const topicMap = new Map();
         const msgById = new Map(folderMessages.map((m) => [m.id, m]));
+        const topics = selectSubjectTopics(folderMessages, getPathContextTokens(targetRootFolder, folder));
 
-        for (const msg of folderMessages) {
-          const topics = extractCandidateTopics(msg.subject);
-          for (const topic of topics) {
-            if (topic.toLowerCase() === folder.name.toLowerCase()) continue;
-            if (!topicMap.has(topic)) topicMap.set(topic, []);
-            topicMap.get(topic).push(msg.id);
-          }
-        }
-
-        const sortedTopics = Array.from(topicMap.entries())
-          .filter(([, ids]) => ids.length >= RUNTIME.minSubjectCount)
-          .sort((a, b) => b[1].length - a[1].length || b[0].length - a[0].length);
-
-        const movedInPass2 = new Set();
-
-        for (const [topic, msgIds] of sortedTopics) {
-          const remainingIds = msgIds.filter((id) => !movedInPass2.has(id));
-          if (remainingIds.length < RUNTIME.minSubjectCount) continue;
-
+        for (const { topic, ids } of topics) {
           currentStage = `Pass 2 creating/opening topic folder "${topic}" under ${folder.path}`;
           const topicSubfolder = await tryGetOrCreateChildFolder(folder, topic, isDryRun, createdPathsSet);
           if (!topicSubfolder) continue;
+          // Kept for Pass 3 year splitting only (Pass 2 iterates the snapshot above).
           foldersForSubjectPass.set(topicSubfolder.path, topicSubfolder);
 
           if (isDryRun) {
-            totalMovedCount += remainingIds.length;
+            totalMovedCount += ids.length;
             dryRunEntries.push({
               stage: "Pass 2 (Subject)",
               destPath: topicSubfolder.path,
               isNewFolder: Boolean(topicSubfolder.isDryRunPlaceholder),
-              count: remainingIds.length,
-              sampleSubjects: remainingIds.slice(0, 3).map((id) => msgById.get(id)?.subject || "(No Subject)")
+              count: ids.length,
+              sampleSubjects: ids.slice(0, 3).map((id) => msgById.get(id)?.subject || "(No Subject)")
             });
           } else if (!topicSubfolder.isDryRunPlaceholder) {
-            currentStage = `Pass 2 moving ${remainingIds.length} messages to ${topicSubfolder.path}`;
-            const res = await moveMessagesInChunks(remainingIds, topicSubfolder, "Sorting");
+            currentStage = `Pass 2 moving ${ids.length} messages to ${topicSubfolder.path}`;
+            const res = await moveMessagesInChunks(ids, topicSubfolder, "Sorting");
             totalMovedCount += res.movedCount;
             totalFailedCount += res.failedCount;
-            for (const id of remainingIds) {
+            for (const id of ids) {
               const m = msgById.get(id);
-              if (m) {
-                undoMoves.push({
-                  id: m.id,
-                  fromPath: m.folder.path,
-                  toPath: topicSubfolder.path,
-                  subject: m.subject || "",
-                  date: m.date ? new Date(m.date).getTime() : 0,
-                  author: m.author || ""
-                });
-              }
+              if (!m || res.failedIds.has(id)) continue;
+              undoMoves.push({
+                id: m.id,
+                fromPath: m.folder.path,
+                toPath: topicSubfolder.path,
+                subject: m.subject || "",
+                date: m.date ? new Date(m.date).getTime() : 0,
+                author: m.author || ""
+              });
             }
           }
-          remainingIds.forEach((id) => movedInPass2.add(id));
         }
       }
     }
@@ -2460,6 +2665,7 @@ async function runHierarchicalSort(targetRootFolder, options = {}) {
               totalMovedCount += res.movedCount;
               totalFailedCount += res.failedCount;
               for (const m of yrMsgs) {
+                if (res.failedIds.has(m.id)) continue;
                 undoMoves.push({
                   id: m.id,
                   fromPath: m.folder.path,
@@ -2510,30 +2716,15 @@ async function runHierarchicalSort(targetRootFolder, options = {}) {
       );
       await openExtensionTab("dashboard.html");
     } else {
-      if (undoMoves.length > 0) {
-        currentStage = `Saving undo journal (${undoMoves.length} moves)`;
-        try {
-          // Cap stored undo entries at max(3,000, maxMessagesPerRun up to 5,000) so controlled passes remain undoable
-          const undoLimit = Math.min(5000, Math.max(3000, RUNTIME.maxMessagesPerRun || 3000));
-          const cappedMoves = undoMoves.slice(0, undoLimit);
-          await browser.storage.local.set({
-            lastUndoJournal: {
-              timestamp: Date.now(),
-              accountId: targetRootFolder.accountId,
-              rootPath: targetRootFolder.path,
-              moves: cappedMoves,
-              createdPaths: Array.from(createdPathsSet)
-            }
-          });
-        } catch (journalErr) {
-          await reportIssue("Warning", targetRootFolder.path, "Sort succeeded, but Undo journal was too large to save", journalErr);
-        }
-      }
+      currentStage = `Saving undo journal (${undoMoves.length} moves)`;
+      await saveUndoJournal(targetRootFolder, undoMoves, createdPathsSet, false);
+      const createFailureNote = await reportFolderCreateFailures(targetRootFolder.path);
       await appendActivityLog(
         "Auto-Sort",
         targetRootFolder.path,
         `Sorted ${totalMovedCount} messages` +
         (totalFailedCount > 0 ? ` (${totalFailedCount} failed)` : "") +
+        createFailureNote +
         (deferredCapCount > 0 ? ` (${deferredCapCount} deferred by Max Messages Per Run cap)` : "") +
         ` (${skippedGuardCount} skipped by guards)`
       );
@@ -2543,6 +2734,15 @@ async function runHierarchicalSort(targetRootFolder, options = {}) {
     // carries no context of its own.
     console.error(`[AutoSorter][DEBUG] Sort of ${targetRootFolder.path} failed during stage: ${currentStage}`, err);
     if (err && err.stack) console.error(`[AutoSorter][DEBUG] Stack:\n${err.stack}`);
+    if (!isDryRun) {
+      // Keep whatever was already moved undoable, and still report folder failures.
+      try {
+        await saveUndoJournal(targetRootFolder, undoMoves, createdPathsSet, true);
+        await reportFolderCreateFailures(targetRootFolder.path);
+      } catch (_) {
+        // never mask the original error
+      }
+    }
     const wrapped = new Error(`${err && err.message ? err.message : String(err)} [stage: ${currentStage}]`);
     wrapped.cause = err;
     throw wrapped;
