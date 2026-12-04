@@ -2176,11 +2176,13 @@ async function reportFolderCreateFailures(rootPath) {
 /**
  * Persists the undo journal, capped to keep `storage.local` writes bounded.
  */
+const UNDO_JOURNAL_LIMIT = 30000;
+
 async function saveUndoJournal(targetRootFolder, undoMoves, createdPathsSet, partial) {
-  if (undoMoves.length === 0) return;
+  if (undoMoves.length === 0) return 0;
+  const undoLimit = UNDO_JOURNAL_LIMIT;
   try {
-    // Cap stored undo entries at max(3,000, maxMessagesPerRun up to 5,000) so controlled passes remain undoable
-    const undoLimit = Math.min(5000, Math.max(3000, RUNTIME.maxMessagesPerRun || 3000));
+    // Each message is moved once per run, so 30,000 entries covers a large inbox in one journal.
     await browser.storage.local.set({
       lastUndoJournal: {
         timestamp: Date.now(),
@@ -2191,8 +2193,10 @@ async function saveUndoJournal(targetRootFolder, undoMoves, createdPathsSet, par
         createdPaths: Array.from(createdPathsSet)
       }
     });
+    return Math.min(undoMoves.length, undoLimit);
   } catch (journalErr) {
     await reportIssue("Warning", targetRootFolder.path, "Undo journal was too large to save", journalErr);
+    return 0;
   }
 }
 
@@ -2295,8 +2299,76 @@ function selectSubjectTopics(messages, contextTokens) {
 // ============================================================================
 
 /**
- * Executes the complete multi-pass hierarchical sort (or Dry-Run preview)
- * starting at `targetRootFolder`.
+ * Creates the structured report saved as `lastRunReport` and shown on the dashboard.
+ * @returns {Object}
+ */
+function newRunReport(rootFolder, isDryRun) {
+  return {
+    timestamp: Date.now(),
+    finishedAt: null,
+    rootPath: rootFolder.path,
+    mode: isDryRun ? "dry-run" : "live",
+    status: "running",
+    stage: "",
+    error: null,
+    durationsMs: {},
+    counts: {
+      foldersScanned: 0,
+      messagesScanned: 0,
+      guardSkipped: 0,
+      deferredByCap: 0,
+      analysed: 0,
+      unchanged: 0,
+      plannedMoves: 0,
+      plannedByStage: {},
+      newFoldersPlanned: 0,
+      foldersCreated: 0,
+      folderCreateFailures: 0,
+      fallbackMessages: 0,
+      leftInPlace: 0,
+      moved: 0,
+      moveFailed: 0,
+      undoEntries: 0
+    },
+    checks: [],
+    warnings: [],
+    newFolders: [],
+    createFailures: []
+  };
+}
+
+async function saveRunReport(report) {
+  report.finishedAt = Date.now();
+  try {
+    await browser.storage.local.set({ lastRunReport: report });
+  } catch (err) {
+    console.warn("[AutoSorter][DEBUG] Could not save run report", err);
+  }
+}
+
+/** Folder names that commonly upset a local (mbox) mail store: non-ASCII, very long, odd punctuation. */
+function describeRiskyFolderName(name) {
+  if (/[^\x20-\x7e]/.test(name)) return "non-ASCII characters";
+  if (name.length > 40) return "longer than 40 characters";
+  if (/[()'’&,;%#]/.test(name)) return "punctuation";
+  return null;
+}
+
+/**
+ * Executes the hierarchical sort (or Dry-Run preview) starting at `targetRootFolder`.
+ *
+ * The run is split into phases so nothing is moved until the whole plan is known and
+ * every folder it needs exists:
+ *   1. Scan    – list folders and messages (read-only).
+ *   2. Plan    – decide every message's FINAL folder in memory (Pass 1 sender, Pass 2
+ *                subject topic, Pass 3 year). Dry-Run stops here and stores the plan.
+ *   3. Check   – create and delete a test folder; if Thunderbird refuses, stop (nothing moved).
+ *   4. Create  – create all needed folders, parents first. If creation breaks down
+ *                completely, the empty folders made this run are removed and the run stops
+ *                before moving anything. A folder that alone fails sends its messages to the
+ *                nearest existing ancestor instead.
+ *   5. Move    – each message is moved once, straight to its final folder.
+ *   6. Report  – undo journal, `lastRunReport`, activity log.
  *
  * @param {Object} targetRootFolder
  * @param {{ forceLive?: boolean }} [options={}]
@@ -2304,25 +2376,34 @@ function selectSubjectTopics(messages, contextTokens) {
  */
 async function runHierarchicalSort(targetRootFolder, options = {}) {
   const isDryRun = options.forceLive ? false : RUNTIME.dryRunMode;
+  const report = newRunReport(targetRootFolder, isDryRun);
   let currentStage = `Scanning ${targetRootFolder.path}`;
+  let phaseStart = Date.now();
+  function endPhase(name) {
+    report.durationsMs[name] = Date.now() - phaseStart;
+    phaseStart = Date.now();
+  }
   setStatusBadge(true, `Scanning ${targetRootFolder.name}...`);
 
   resetFolderCreateGuard();
   const undoMoves = [];
   const createdPathsSet = new Set();
-  const dryRunEntries = [];
 
   try {
+    // ------------------------------------------------------------------------
+    // PHASE 1: Scan (read-only)
+    // ------------------------------------------------------------------------
     currentStage = `Collecting folder subtree of ${targetRootFolder.path}`;
     const subtreeFolders = await collectSafeSubtree(targetRootFolder);
-    const existingFolderBySkel = new Map();
+    report.counts.foldersScanned = subtreeFolders.length;
 
+    // Existing brand folders are matched only among the root's DIRECT children, so a
+    // nested topic folder (e.g. Lore/Openai/Google) never captures a whole brand.
+    const existingFolderBySkel = new Map();
     for (const f of subtreeFolders) {
-      if (f.path === targetRootFolder.path) continue;
+      if (getRelativeDepth(targetRootFolder, f) !== 1) continue;
       const skel = getDomainSkeleton(f.name);
-      if (skel && !existingFolderBySkel.has(skel)) {
-        existingFolderBySkel.set(skel, f);
-      }
+      if (skel && !existingFolderBySkel.has(skel)) existingFolderBySkel.set(skel, f);
     }
 
     const rawMessages = [];
@@ -2332,36 +2413,94 @@ async function runHierarchicalSort(targetRootFolder, options = {}) {
       if (i % 10 === 0) {
         setStatusBadge(true, `Scanning folder ${i + 1}/${subtreeFolders.length} (${rawMessages.length} msgs)...`);
       }
-      const msgs = await getAllMessagesInFolder(folder);
-      rawMessages.push(...msgs);
+      rawMessages.push(...(await getAllMessagesInFolder(folder)));
     }
+    report.counts.messagesScanned = rawMessages.length;
 
     const eligibleMessages = [];
-    let skippedGuardCount = 0;
     for (const msg of rawMessages) {
-      if (passesActiveMailGuards(msg)) {
-        eligibleMessages.push(msg);
-      } else {
-        skippedGuardCount++;
-      }
+      if (passesActiveMailGuards(msg)) eligibleMessages.push(msg);
+      else report.counts.guardSkipped++;
     }
-
     let allMessages = eligibleMessages;
-    let deferredCapCount = 0;
     if (RUNTIME.maxMessagesPerRun > 0 && eligibleMessages.length > RUNTIME.maxMessagesPerRun) {
       allMessages = eligibleMessages.slice(0, RUNTIME.maxMessagesPerRun);
-      deferredCapCount = eligibleMessages.length - allMessages.length;
+      report.counts.deferredByCap = eligibleMessages.length - allMessages.length;
+    }
+    report.counts.analysed = allMessages.length;
+    endPhase("scan");
+
+    // ------------------------------------------------------------------------
+    // PHASE 2: Plan (in memory, no Thunderbird changes)
+    // ------------------------------------------------------------------------
+    currentStage = `Planning (${allMessages.length} messages)`;
+    setStatusBadge(true, `Planning ${allMessages.length} emails...`);
+    await yieldToEventLoop();
+
+    // Folder tree model: one node per existing folder, plus planned new folders.
+    const nodes = new Map();
+    const keyOf = (path) => path.toLowerCase();
+    const rootNode = { path: targetRootFolder.path, name: targetRootFolder.name, parent: null, folder: targetRootFolder, depth: 0, isNew: false, stage: null };
+    nodes.set(keyOf(rootNode.path), rootNode);
+    for (const f of subtreeFolders.slice().sort((a, b) => a.path.length - b.path.length)) {
+      if (f.path === targetRootFolder.path) continue;
+      const parent = nodes.get(keyOf(f.path.slice(0, f.path.lastIndexOf("/"))));
+      if (!parent) continue;
+      nodes.set(keyOf(f.path), { path: f.path, name: f.name, parent, folder: f, depth: parent.depth + 1, isNew: false, stage: null });
     }
 
-    currentStage = `Building identity graph (${allMessages.length} messages)`;
-    setStatusBadge(true, `Analysing ${allMessages.length} emails...`);
-    await yieldToEventLoop();
-    const identityGraph = buildIdentityGraph(allMessages, existingFolderBySkel);
-    setStatusBadge(true, `Grouping ${allMessages.length} emails...`);
+    function childNode(parent, rawName, stage) {
+      if (!parent || parent.depth >= RUNTIME.maxFolderDepth) return null;
+      const safeName = sanitizeFolderSegment(rawName) || "Sorted";
+      const lower = safeName.toLowerCase();
+      if (RUNTIME.protectedFolderNames.has(lower) || BUILTIN_PROTECTED_NAMES.has(lower) || lower === "inbox") return null;
+      const path = `${parent.path}/${safeName}`;
+      let node = nodes.get(keyOf(path));
+      if (!node) {
+        node = { path, name: safeName, parent, folder: null, depth: parent.depth + 1, isNew: true, stage };
+        nodes.set(keyOf(path), node);
+      }
+      return node;
+    }
+    function isAncestor(a, b) {
+      for (let n = b.parent; n; n = n.parent) if (n === a) return true;
+      return false;
+    }
 
-    // ------------------------------------------------------------------------
-    // PASS 1A: Canonical Domain, Custom Alias & Relay Entity Grouping
-    // ------------------------------------------------------------------------
+    const originOf = new Map();
+    const locOf = new Map();
+    const stageOf = new Map();
+    const msgById = new Map();
+    for (const msg of allMessages) {
+      const origin = nodes.get(keyOf(msg.folder.path));
+      if (!origin) continue;
+      originOf.set(msg.id, origin);
+      locOf.set(msg.id, origin);
+      msgById.set(msg.id, msg);
+    }
+    function assign(msg, node, stage) {
+      const origin = originOf.get(msg.id);
+      if (!origin || !node) return;
+      if (origin === node || isAncestor(node, origin)) {
+        locOf.set(msg.id, origin); // already filed there (or deeper): leave it alone
+        stageOf.delete(msg.id);
+        return;
+      }
+      locOf.set(msg.id, node);
+      stageOf.set(msg.id, stage);
+    }
+    function indexByLocation() {
+      const idx = new Map();
+      for (const [id, node] of locOf.entries()) {
+        if (!idx.has(node)) idx.set(node, []);
+        idx.get(node).push(msgById.get(id));
+      }
+      return idx;
+    }
+
+    // ---- Pass 1A: canonical domain, custom alias & relay entity grouping ----
+    currentStage = `Building identity graph (${allMessages.length} messages)`;
+    const identityGraph = buildIdentityGraph(allMessages, existingFolderBySkel);
     const newBrandSkels = new Map();
     const domainBuckets = new Map();
 
@@ -2371,6 +2510,7 @@ async function runHierarchicalSort(targetRootFolder, options = {}) {
         await yieldToEventLoop();
       }
       const msg = allMessages[idx];
+      if (!originOf.has(msg.id)) continue;
       const parsed = parseAuthorAddress(msg.author || "");
       if (!parsed) continue;
 
@@ -2390,7 +2530,6 @@ async function runHierarchicalSort(targetRootFolder, options = {}) {
           break;
         }
       }
-
       if (!bucketKey) {
         for (const [newSkel, canonName] of newBrandSkels.entries()) {
           if (areRelatedBrands(skel, newSkel)) {
@@ -2404,34 +2543,23 @@ async function runHierarchicalSort(targetRootFolder, options = {}) {
           }
         }
       }
-
       if (!bucketKey) {
         newBrandSkels.set(skel, identity.brand);
         bucketKey = `new:${identity.brand.toLowerCase()}`;
       }
 
       if (!domainBuckets.has(bucketKey)) {
-        domainBuckets.set(bucketKey, {
-          existingFolder,
-          brandName: resolvedName,
-          items: [],
-          nonRelayDomains: new Set(),
-          isAlias: identity.isAlias
-        });
+        domainBuckets.set(bucketKey, { existingFolder, brandName: resolvedName, items: [], nonRelayDomains: new Set(), isAlias: identity.isAlias });
       } else if (!existingFolder && resolvedName.length < domainBuckets.get(bucketKey).brandName.length) {
         domainBuckets.get(bucketKey).brandName = resolvedName;
       }
-
       const bucketObj = domainBuckets.get(bucketKey);
       bucketObj.items.push({ msg, localPart: identity.localPart });
       if (identity.isAlias) bucketObj.isAlias = true;
-
-      if (!isPlatformRelay(parsed.fullDomain)) {
-        bucketObj.nonRelayDomains.add(parsed.fullDomain);
-      }
+      if (!isPlatformRelay(parsed.fullDomain)) bucketObj.nonRelayDomains.add(parsed.fullDomain);
     }
 
-    // Collect non-relay domain candidates for dashboard.js Filter Exporter
+    // Non-relay domain candidates for the dashboard Filter Exporter
     const filterCandidates = [];
     for (const bucket of domainBuckets.values()) {
       if (bucket.nonRelayDomains.size === 0) continue;
@@ -2444,198 +2572,68 @@ async function runHierarchicalSort(targetRootFolder, options = {}) {
       });
     }
 
-    // ------------------------------------------------------------------------
-    // PASS 1B: Local-Part / Relay Sender Sub-Clustering & Chunked Moves
-    // ------------------------------------------------------------------------
-    const movePlan = new Map();
-    const foldersForSubjectPass = new Map();
-    foldersForSubjectPass.set(targetRootFolder.path, targetRootFolder);
-
-    function queueMove(destFolder, msg) {
-      if (msg.folder.path === destFolder.path || msg.folder.path.startsWith(destFolder.path + "/")) {
-        return;
-      }
-      if (!movePlan.has(destFolder.path)) {
-        movePlan.set(destFolder.path, { folder: destFolder, msgs: [] });
-      }
-      movePlan.get(destFolder.path).msgs.push(msg);
-    }
-
+    // ---- Pass 1B: local-part / relay sender sub-clustering ----
+    const pass1Nodes = new Set();
     for (const bucket of domainBuckets.values()) {
-      if (!bucket.existingFolder && bucket.items.length < RUNTIME.minDomainCount) {
-        continue;
-      }
-      if (!bucket.existingFolder && RUNTIME.maxFolderDepth < 1) {
-        continue;
-      }
+      if (!bucket.existingFolder && bucket.items.length < RUNTIME.minDomainCount) continue;
+      const domainNode = bucket.existingFolder
+        ? nodes.get(keyOf(bucket.existingFolder.path))
+        : childNode(rootNode, bucket.brandName, "Pass 1 (Domain)");
+      if (!domainNode) continue;
+      pass1Nodes.add(domainNode);
 
-      currentStage = `Pass 1A creating/opening folder "${bucket.brandName}" under ${targetRootFolder.path}`;
-      const domainFolder = bucket.existingFolder
-        || await tryGetOrCreateChildFolder(targetRootFolder, bucket.brandName, isDryRun, createdPathsSet);
-      if (!domainFolder) continue;
-
-      const domainDepth = getRelativeDepth(targetRootFolder, domainFolder);
-      foldersForSubjectPass.set(domainFolder.path, domainFolder);
-
-      if (!RUNTIME.enableLocalPartSplit || domainDepth >= RUNTIME.maxFolderDepth) {
-        for (const { msg } of bucket.items) queueMove(domainFolder, msg);
+      if (!RUNTIME.enableLocalPartSplit || domainNode.depth >= RUNTIME.maxFolderDepth) {
+        for (const { msg } of bucket.items) assign(msg, domainNode, "Pass 1 (Domain)");
         continue;
       }
 
       const localGroups = new Map();
-      const ungroupedMsgs = [];
-
+      const ungrouped = [];
       for (const { msg, localPart } of bucket.items) {
-        if (!localPart) {
-          ungroupedMsgs.push(msg);
-          continue;
-        }
+        if (!localPart) { ungrouped.push(msg); continue; }
         if (!localGroups.has(localPart)) localGroups.set(localPart, []);
         localGroups.get(localPart).push(msg);
       }
-
-      currentStage = `Pass 1B listing subfolders of ${domainFolder.path}`;
-      const existingChildren = domainFolder.isDryRunPlaceholder
-        ? []
-        : await browser.folders.getSubFolders(domainFolder, false);
       const hasMultipleLocals = localGroups.size > 1;
-
       for (const [localName, localMsgs] of localGroups.entries()) {
-        const existingLocalFolder = existingChildren.find(
-          (f) => f.name.toLowerCase() === localName.toLowerCase()
-        );
-
-        if (existingLocalFolder || (hasMultipleLocals && localMsgs.length >= RUNTIME.minLocalPartCount)) {
-          currentStage = `Pass 1B creating/opening folder "${localName}" under ${domainFolder.path}`;
-          const localFolder = existingLocalFolder
-            || await tryGetOrCreateChildFolder(domainFolder, localName, isDryRun, createdPathsSet);
-          if (!localFolder) {
-            ungroupedMsgs.push(...localMsgs);
-            continue;
-          }
-
-          foldersForSubjectPass.set(localFolder.path, localFolder);
-          for (const msg of localMsgs) queueMove(localFolder, msg);
-        } else {
-          ungroupedMsgs.push(...localMsgs);
-        }
+        const existingLocal = nodes.get(keyOf(`${domainNode.path}/${sanitizeFolderSegment(localName)}`));
+        const wantsFolder = (existingLocal && !existingLocal.isNew) ||
+          (hasMultipleLocals && localMsgs.length >= RUNTIME.minLocalPartCount);
+        const localNode = wantsFolder ? childNode(domainNode, localName, "Pass 1 (Sender)") : null;
+        if (!localNode) { ungrouped.push(...localMsgs); continue; }
+        pass1Nodes.add(localNode);
+        for (const msg of localMsgs) assign(msg, localNode, "Pass 1 (Sender)");
       }
-
-      for (const msg of ungroupedMsgs) queueMove(domainFolder, msg);
+      for (const msg of ungrouped) assign(msg, domainNode, "Pass 1 (Domain)");
     }
 
-    let totalMovedCount = 0;
-    let totalFailedCount = 0;
-
-    for (const { folder, msgs } of movePlan.values()) {
-      if (msgs.length === 0) continue;
-
-      if (isDryRun) {
-        totalMovedCount += msgs.length;
-        dryRunEntries.push({
-          stage: "Pass 1 (Domain)",
-          destPath: folder.path,
-          isNewFolder: Boolean(folder.isDryRunPlaceholder),
-          count: msgs.length,
-          sampleSubjects: msgs.slice(0, 3).map((m) => m.subject || "(No Subject)")
-        });
-      } else if (!folder.isDryRunPlaceholder) {
-        currentStage = `Pass 1 moving ${msgs.length} messages to ${folder.path}`;
-        const res = await moveMessagesInChunks(msgs.map((m) => m.id), folder, "Sorting");
-        totalMovedCount += res.movedCount;
-        totalFailedCount += res.failedCount;
-        for (const m of msgs) {
-          if (res.failedIds.has(m.id)) continue;
-          undoMoves.push({
-            id: m.id,
-            fromPath: m.folder.path,
-            toPath: folder.path,
-            subject: m.subject || "",
-            date: m.date ? new Date(m.date).getTime() : 0,
-            author: m.author || ""
-          });
-        }
-      }
-    }
-
-    // ------------------------------------------------------------------------
-    // PASS 2: Subject Topic Sub-Clustering inside Sender Folders
-    // ------------------------------------------------------------------------
+    // ---- Pass 2: subject topics inside Pass 1 sender folders (never the root, never re-split) ----
+    const pass2Nodes = new Set();
     if (RUNTIME.enableSubjectSplit) {
-      // Snapshot the Pass 1 sender folders: the sort root is never split by subject, and
-      // topic folders created below are never re-split (iterating the live Map would visit them).
-      const subjectCandidates = Array.from(foldersForSubjectPass.values()).filter(
-        (f) => !f.isDryRunPlaceholder && f.path !== targetRootFolder.path
-      );
       const minFolderSize = RUNTIME.minSubjectCount * SUBJECT_SPLIT_RULES.minFolderSizeFactor;
-
-      for (const folder of subjectCandidates) {
-        const currentDepth = getRelativeDepth(targetRootFolder, folder);
-        if (currentDepth >= RUNTIME.maxFolderDepth) continue;
-
-        currentStage = `Pass 2 subject clustering in ${folder.path}`;
-        let folderMessages = (await getAllMessagesInFolder(folder)).filter(passesActiveMailGuards);
+      const byLoc = indexByLocation();
+      for (const node of pass1Nodes) {
+        if (node === rootNode || node.depth >= RUNTIME.maxFolderDepth) continue;
+        let folderMessages = byLoc.get(node) || [];
         if (folderMessages.length < minFolderSize) continue;
-        // Cap per-folder subject topic analysis to 2,500 messages to keep 10k+ folders fast
-        if (folderMessages.length > 2500) {
-          folderMessages = folderMessages.slice(0, 2500);
-        }
-
-        const msgById = new Map(folderMessages.map((m) => [m.id, m]));
-        const topics = selectSubjectTopics(folderMessages, getPathContextTokens(targetRootFolder, folder));
-
-        for (const { topic, ids } of topics) {
-          currentStage = `Pass 2 creating/opening topic folder "${topic}" under ${folder.path}`;
-          const topicSubfolder = await tryGetOrCreateChildFolder(folder, topic, isDryRun, createdPathsSet);
-          if (!topicSubfolder) continue;
-          // Kept for Pass 3 year splitting only (Pass 2 iterates the snapshot above).
-          foldersForSubjectPass.set(topicSubfolder.path, topicSubfolder);
-
-          if (isDryRun) {
-            totalMovedCount += ids.length;
-            dryRunEntries.push({
-              stage: "Pass 2 (Subject)",
-              destPath: topicSubfolder.path,
-              isNewFolder: Boolean(topicSubfolder.isDryRunPlaceholder),
-              count: ids.length,
-              sampleSubjects: ids.slice(0, 3).map((id) => msgById.get(id)?.subject || "(No Subject)")
-            });
-          } else if (!topicSubfolder.isDryRunPlaceholder) {
-            currentStage = `Pass 2 moving ${ids.length} messages to ${topicSubfolder.path}`;
-            const res = await moveMessagesInChunks(ids, topicSubfolder, "Sorting");
-            totalMovedCount += res.movedCount;
-            totalFailedCount += res.failedCount;
-            for (const id of ids) {
-              const m = msgById.get(id);
-              if (!m || res.failedIds.has(id)) continue;
-              undoMoves.push({
-                id: m.id,
-                fromPath: m.folder.path,
-                toPath: topicSubfolder.path,
-                subject: m.subject || "",
-                date: m.date ? new Date(m.date).getTime() : 0,
-                author: m.author || ""
-              });
-            }
-          }
+        if (folderMessages.length > 2500) folderMessages = folderMessages.slice(0, 2500);
+        currentStage = `Planning subject topics for ${node.path}`;
+        for (const { topic, ids } of selectSubjectTopics(folderMessages, getPathContextTokens(targetRootFolder, node))) {
+          const topicNode = childNode(node, topic, "Pass 2 (Subject)");
+          if (!topicNode) continue;
+          pass2Nodes.add(topicNode);
+          for (const id of ids) assign(msgById.get(id), topicNode, "Pass 2 (Subject)");
         }
       }
     }
 
-    // ------------------------------------------------------------------------
-    // PASS 3: Year-Based Splitting for High-Volume Folders
-    // ------------------------------------------------------------------------
+    // ---- Pass 3: year split for high-volume folders ----
     if (RUNTIME.yearSplitThreshold > 0) {
-      for (const folder of foldersForSubjectPass.values()) {
-        if (folder.isDryRunPlaceholder || folder.path === targetRootFolder.path) continue;
-        const currentDepth = getRelativeDepth(targetRootFolder, folder);
-        if (currentDepth >= RUNTIME.maxFolderDepth) continue;
-        if (/^20\d{2}$/.test(folder.name)) continue;
-
-        currentStage = `Pass 3 listing messages in ${folder.path}`;
-        const folderMessages = (await getAllMessagesInFolder(folder)).filter(passesActiveMailGuards);
+      const byLoc = indexByLocation();
+      for (const node of [...pass1Nodes, ...pass2Nodes]) {
+        if (node === rootNode || node.depth >= RUNTIME.maxFolderDepth || /^(19|20)\d{2}$/.test(node.name)) continue;
+        const folderMessages = byLoc.get(node) || [];
         if (folderMessages.length < RUNTIME.yearSplitThreshold) continue;
-
         const byYear = new Map();
         for (const m of folderMessages) {
           if (!m.date) continue;
@@ -2643,105 +2641,266 @@ async function runHierarchicalSort(targetRootFolder, options = {}) {
           if (!byYear.has(yr)) byYear.set(yr, []);
           byYear.get(yr).push(m);
         }
-
-        if (byYear.size > 1) {
-          for (const [yr, yrMsgs] of byYear.entries()) {
-            currentStage = `Pass 3 creating/opening year folder "${yr}" under ${folder.path}`;
-            const yrFolder = await tryGetOrCreateChildFolder(folder, yr, isDryRun, createdPathsSet);
-            if (!yrFolder) continue;
-
-            if (isDryRun) {
-              totalMovedCount += yrMsgs.length;
-              dryRunEntries.push({
-                stage: "Pass 3 (Year)",
-                destPath: yrFolder.path,
-                isNewFolder: Boolean(yrFolder.isDryRunPlaceholder),
-                count: yrMsgs.length,
-                sampleSubjects: yrMsgs.slice(0, 3).map((m) => m.subject || "(No Subject)")
-              });
-            } else if (!yrFolder.isDryRunPlaceholder) {
-              currentStage = `Pass 3 moving ${yrMsgs.length} messages to ${yrFolder.path}`;
-              const res = await moveMessagesInChunks(yrMsgs.map((m) => m.id), yrFolder, "Year-splitting");
-              totalMovedCount += res.movedCount;
-              totalFailedCount += res.failedCount;
-              for (const m of yrMsgs) {
-                if (res.failedIds.has(m.id)) continue;
-                undoMoves.push({
-                  id: m.id,
-                  fromPath: m.folder.path,
-                  toPath: yrFolder.path,
-                  subject: m.subject || "",
-                  date: m.date ? new Date(m.date).getTime() : 0,
-                  author: m.author || ""
-                });
-              }
-            }
-          }
+        if (byYear.size <= 1) continue;
+        for (const [yr, yrMsgs] of byYear.entries()) {
+          const yrNode = childNode(node, yr, "Pass 3 (Year)");
+          if (!yrNode) continue;
+          for (const m of yrMsgs) assign(m, yrNode, "Pass 3 (Year)");
         }
       }
     }
 
-    currentStage = `Saving ${filterCandidates.length} filter candidates`;
+    // ---- Final plan: one move per message, straight to its final folder ----
+    const planned = new Map(); // dest node -> msgs
+    for (const [id, dest] of locOf.entries()) {
+      if (dest === originOf.get(id)) { report.counts.unchanged++; continue; }
+      if (!planned.has(dest)) planned.set(dest, []);
+      planned.get(dest).push(msgById.get(id));
+      const st = stageOf.get(id) || "Pass 1 (Domain)";
+      report.counts.plannedByStage[st] = (report.counts.plannedByStage[st] || 0) + 1;
+      report.counts.plannedMoves++;
+    }
+
+    const neededNew = new Set();
+    for (const dest of planned.keys()) {
+      for (let n = dest; n && !n.folder; n = n.parent) neededNew.add(n);
+    }
+    const toCreate = Array.from(neededNew).sort((a, b) => a.depth - b.depth || a.path.localeCompare(b.path));
+    report.counts.newFoldersPlanned = toCreate.length;
+    report.newFolders = toCreate.slice(0, 300).map((n) => n.path);
+
+    // Pre-run sanity warnings
+    const topLevelNew = toCreate.filter((n) => n.depth === 1).length;
+    if (toCreate.length > 150) report.warnings.push(`This run will create ${toCreate.length} new folders (${topLevelNew} directly under ${targetRootFolder.name}). Consider a smaller "Max Messages Per Run" for a first test.`);
+    const risky = toCreate.map((n) => [n.path, describeRiskyFolderName(n.name)]).filter(([, why]) => why);
+    if (risky.length > 0) {
+      report.warnings.push(`${risky.length} planned folder name(s) may be rejected by the local mail store, e.g. ` +
+        risky.slice(0, 5).map(([p, why]) => `"${p}" (${why})`).join(", "));
+    }
+    endPhase("plan");
+
+    const entries = Array.from(planned.entries())
+      .sort((a, b) => a[0].path.localeCompare(b[0].path))
+      .map(([dest, msgs]) => ({
+        stage: stageOf.get(msgs[0].id) || "Pass 1 (Domain)",
+        destPath: dest.path,
+        isNewFolder: !dest.folder,
+        count: msgs.length,
+        sampleSubjects: msgs.slice(0, 3).map((m) => m.subject || "(No Subject)")
+      }));
+
     await browser.storage.local.set({
-      lastFilterCandidates: {
-        timestamp: Date.now(),
-        rootPath: targetRootFolder.path,
-        items: filterCandidates
-      }
+      lastFilterCandidates: { timestamp: Date.now(), rootPath: targetRootFolder.path, items: filterCandidates }
     });
 
     if (isDryRun) {
+      report.status = "completed";
+      report.checks.push({ name: "Folder-creation test", ok: true, detail: "Not run in Dry-Run (it runs at the start of every live run)." });
       await browser.storage.local.set({
         lastDryRunPlan: {
           timestamp: Date.now(),
           rootPath: targetRootFolder.path,
-          rootFolder: {
-            accountId: targetRootFolder.accountId,
-            path: targetRootFolder.path,
-            name: targetRootFolder.name,
-            type: targetRootFolder.type
-          },
+          rootFolder: { accountId: targetRootFolder.accountId, path: targetRootFolder.path, name: targetRootFolder.name, type: targetRootFolder.type },
           scannedCount: rawMessages.length,
-          skippedGuardCount,
-          deferredCapCount,
-          entries: dryRunEntries
+          skippedGuardCount: report.counts.guardSkipped,
+          deferredCapCount: report.counts.deferredByCap,
+          newFolderCount: toCreate.length,
+          entries
         }
       });
+      await saveRunReport(report);
       await appendActivityLog(
         "Dry-Run",
         targetRootFolder.path,
-        `Staged ${totalMovedCount} planned moves across ${dryRunEntries.length} groups` +
-        (deferredCapCount > 0 ? ` (${deferredCapCount} deferred by Max Messages Per Run cap)` : "") +
-        ` (${skippedGuardCount} skipped by guards)`
+        `Planned ${report.counts.plannedMoves} moves into ${entries.length} folders (${toCreate.length} new)` +
+        (report.counts.deferredByCap > 0 ? ` (${report.counts.deferredByCap} deferred by Max Messages Per Run cap)` : "") +
+        ` (${report.counts.guardSkipped} skipped by guards)` +
+        (report.warnings.length ? ` — ${report.warnings.length} warning(s), see Run Report` : "")
       );
       await openExtensionTab("dashboard.html");
-    } else {
-      currentStage = `Saving undo journal (${undoMoves.length} moves)`;
-      await saveUndoJournal(targetRootFolder, undoMoves, createdPathsSet, false);
-      const createFailureNote = await reportFolderCreateFailures(targetRootFolder.path);
-      await appendActivityLog(
-        "Auto-Sort",
-        targetRootFolder.path,
-        `Sorted ${totalMovedCount} messages` +
-        (totalFailedCount > 0 ? ` (${totalFailedCount} failed)` : "") +
-        createFailureNote +
-        (deferredCapCount > 0 ? ` (${deferredCapCount} deferred by Max Messages Per Run cap)` : "") +
-        ` (${skippedGuardCount} skipped by guards)`
-      );
+      return;
     }
+
+    if (report.counts.plannedMoves === 0) {
+      report.status = "completed";
+      await saveRunReport(report);
+      await appendActivityLog("Auto-Sort", targetRootFolder.path, "Nothing to move: every message is already filed");
+      return;
+    }
+
+    // ------------------------------------------------------------------------
+    // PHASE 3: Pre-flight folder-creation check (nothing moved yet)
+    // ------------------------------------------------------------------------
+    if (toCreate.length > 0) {
+      currentStage = `Pre-flight: test folder under ${targetRootFolder.path}`;
+      setStatusBadge(true, "Checking Thunderbird can create folders...");
+      const probeName = `AutoSorter-Check-${Date.now()}`;
+      let probe = null;
+      try {
+        probe = await browser.folders.create(targetRootFolder.id || targetRootFolder, probeName);
+      } catch (probeErr) {
+        const detail = probeErr && probeErr.message ? probeErr.message : String(probeErr);
+        report.checks.push({ name: "Folder-creation test", ok: false, detail: `Thunderbird refused to create a test folder under ${targetRootFolder.path}: ${detail}` });
+        report.status = "aborted";
+        report.stage = currentStage;
+        report.error = detail;
+        endPhase("check");
+        await saveRunReport(report);
+        await reportIssue(
+          "Error",
+          targetRootFolder.path,
+          "Sort stopped before moving anything: Thunderbird refused to create a test folder. Restart Thunderbird and check the Error Console (Ctrl+Shift+J) for the reason",
+          probeErr
+        );
+        return;
+      }
+      try {
+        await browser.folders.delete(probe);
+        report.checks.push({ name: "Folder-creation test", ok: true, detail: `Created and removed ${probe.path}` });
+      } catch (delErr) {
+        report.checks.push({ name: "Folder-creation test", ok: true, detail: `Created ${probe.path}` });
+        report.warnings.push(`The test folder "${probe.path}" could not be removed automatically; please delete it.`);
+      }
+      endPhase("check");
+    }
+
+    // ------------------------------------------------------------------------
+    // PHASE 4: Create every needed folder before any message moves
+    // ------------------------------------------------------------------------
+    for (let i = 0; i < toCreate.length; i++) {
+      const node = toCreate[i];
+      if (folderCreateGuard.disabled) break;
+      // Nothing has moved yet, so wait out a cool-down rather than skipping folders:
+      // either Thunderbird recovers, or the guard gives up and the run stops cleanly.
+      const waitMs = folderCreateGuard.blockedUntil - Date.now();
+      if (waitMs > 0) {
+        setStatusBadge(true, `Thunderbird refused folders; retrying in ${Math.ceil(waitMs / 1000)}s...`);
+        await new Promise((resolve) => setTimeout(resolve, waitMs));
+      }
+      if (i % 10 === 0) setStatusBadge(true, `Creating folders ${i + 1}/${toCreate.length}...`);
+      currentStage = `Creating folder ${node.path}`;
+      if (!node.parent.folder) { node.failed = true; continue; }
+      const created = await tryGetOrCreateChildFolder(node.parent.folder, node.name, false, createdPathsSet);
+      if (created) {
+        node.folder = created;
+        report.counts.foldersCreated++;
+      } else {
+        node.failed = true;
+      }
+    }
+    report.counts.folderCreateFailures = folderCreateGuard.failures.length + folderCreateGuard.skippedWhileBlocked;
+    report.createFailures = folderCreateGuard.failures.slice(0, 100);
+    endPhase("create");
+
+    if (folderCreateGuard.disabled) {
+      // Creation has broken down: undo the empty folders made so far and stop before moving anything.
+      currentStage = "Removing empty folders created this run";
+      let removed = 0;
+      for (const node of toCreate.slice().reverse()) {
+        if (!node.folder || !createdPathsSet.has(node.path)) continue;
+        try {
+          const subs = await browser.folders.getSubFolders(node.folder, false);
+          const msgs = await getAllMessagesInFolder(node.folder);
+          if (subs.length === 0 && msgs.length === 0) {
+            await browser.folders.delete(node.folder);
+            removed++;
+          }
+        } catch (_) {
+          // leave it; reported below
+        }
+      }
+      report.status = "aborted";
+      report.stage = "Creating folders";
+      report.error = `Thunderbird stopped creating folders after ${report.counts.foldersCreated} were created; ${removed} empty folder(s) were removed again. No messages were moved.`;
+      await saveRunReport(report);
+      await reportFolderCreateFailures(targetRootFolder.path);
+      await reportIssue("Error", targetRootFolder.path, `Sort stopped before moving anything. ${report.error}`);
+      return;
+    }
+
+    // ------------------------------------------------------------------------
+    // PHASE 5: Move each message once, straight to its final folder
+    // ------------------------------------------------------------------------
+    const moveGroups = new Map(); // path -> { node, msgs }
+    for (const [dest, msgs] of planned.entries()) {
+      let target = dest;
+      while (target && !target.folder) target = target.parent; // fallback to nearest existing ancestor
+      for (const msg of msgs) {
+        const origin = originOf.get(msg.id);
+        if (!target || target === origin || isAncestor(target, origin)) {
+          report.counts.leftInPlace++; // its folder could not be created and no parent fits
+          continue;
+        }
+        if (target !== dest) report.counts.fallbackMessages++;
+        if (!moveGroups.has(target.path)) moveGroups.set(target.path, { node: target, msgs: [] });
+        moveGroups.get(target.path).msgs.push(msg);
+      }
+    }
+
+    let doneMoves = 0;
+    const totalMoves = Array.from(moveGroups.values()).reduce((n, g) => n + g.msgs.length, 0);
+    for (const { node, msgs } of moveGroups.values()) {
+      currentStage = `Moving ${msgs.length} messages to ${node.path}`;
+      setStatusBadge(true, `Moving ${doneMoves}/${totalMoves} emails...`);
+      const res = await moveMessagesInChunks(msgs.map((m) => m.id), node.folder, "Sorting");
+      report.counts.moved += res.movedCount;
+      report.counts.moveFailed += res.failedCount;
+      doneMoves += msgs.length;
+      for (const m of msgs) {
+        if (res.failedIds.has(m.id)) continue;
+        undoMoves.push({
+          id: m.id,
+          fromPath: m.folder.path,
+          toPath: node.path,
+          subject: m.subject || "",
+          date: m.date ? new Date(m.date).getTime() : 0,
+          author: m.author || ""
+        });
+      }
+    }
+    endPhase("move");
+
+    // ------------------------------------------------------------------------
+    // PHASE 6: Undo journal & report
+    // ------------------------------------------------------------------------
+    currentStage = `Saving undo journal (${undoMoves.length} moves)`;
+    report.counts.undoEntries = await saveUndoJournal(targetRootFolder, undoMoves, createdPathsSet, false);
+    if (report.counts.undoEntries < undoMoves.length) {
+      report.warnings.push(`Only ${report.counts.undoEntries} of ${undoMoves.length} moves can be undone (undo journal limit).`);
+    }
+    const createFailureNote = await reportFolderCreateFailures(targetRootFolder.path);
+    const hadProblems = report.counts.moveFailed > 0 || report.counts.folderCreateFailures > 0 ||
+      report.counts.leftInPlace > 0 || report.warnings.length > 0;
+    report.status = hadProblems ? "completed-with-problems" : "completed";
+    await saveRunReport(report);
+    await appendActivityLog(
+      "Auto-Sort",
+      targetRootFolder.path,
+      `Sorted ${report.counts.moved} messages into ${moveGroups.size} folders (${report.counts.foldersCreated} new)` +
+      (report.counts.moveFailed > 0 ? ` (${report.counts.moveFailed} failed)` : "") +
+      createFailureNote +
+      (report.counts.fallbackMessages > 0 ? ` (${report.counts.fallbackMessages} sent to a parent folder instead)` : "") +
+      (report.counts.leftInPlace > 0 ? ` (${report.counts.leftInPlace} left in place because their folder could not be created)` : "") +
+      (report.counts.deferredByCap > 0 ? ` (${report.counts.deferredByCap} deferred by Max Messages Per Run cap)` : "") +
+      ` (${report.counts.guardSkipped} skipped by guards)`
+    );
   } catch (err) {
     // Surface WHERE the failure happened: Thunderbird's generic "An unexpected error occurred"
     // carries no context of its own.
     console.error(`[AutoSorter][DEBUG] Sort of ${targetRootFolder.path} failed during stage: ${currentStage}`, err);
     if (err && err.stack) console.error(`[AutoSorter][DEBUG] Stack:\n${err.stack}`);
-    if (!isDryRun) {
-      // Keep whatever was already moved undoable, and still report folder failures.
-      try {
-        await saveUndoJournal(targetRootFolder, undoMoves, createdPathsSet, true);
+    try {
+      report.status = "failed";
+      report.stage = currentStage;
+      report.error = err && err.message ? err.message : String(err);
+      if (!isDryRun) {
+        // Keep whatever was already moved undoable, and still report folder failures.
+        report.counts.undoEntries = await saveUndoJournal(targetRootFolder, undoMoves, createdPathsSet, true);
         await reportFolderCreateFailures(targetRootFolder.path);
-      } catch (_) {
-        // never mask the original error
       }
+      await saveRunReport(report);
+    } catch (_) {
+      // never mask the original error
     }
     const wrapped = new Error(`${err && err.message ? err.message : String(err)} [stage: ${currentStage}]`);
     wrapped.cause = err;
