@@ -1,5 +1,5 @@
 // ============================================================================
-// Auto Hierarchical Sorter, Account Unsort & Configurable Options (v2.7.0)
+// Auto Hierarchical Sorter, Account Unsort, Options & Built-in Help (v2.8.0)
 // ============================================================================
 
 const DEFAULT_SETTINGS = {
@@ -107,6 +107,16 @@ function buildRuntimeConfig(rawSettings) {
   };
 }
 
+async function openHelpTab() {
+  const url = browser.runtime.getURL("help.html");
+  const existingTabs = await browser.tabs.query({ url });
+  if (existingTabs && existingTabs.length > 0) {
+    await browser.tabs.update(existingTabs[0].id, { active: true });
+    return;
+  }
+  await browser.tabs.create({ url });
+}
+
 async function reloadSettingsAndMenus() {
   const stored = await browser.storage.local.get(DEFAULT_SETTINGS);
   RUNTIME = buildRuntimeConfig(stored);
@@ -114,7 +124,7 @@ async function reloadSettingsAndMenus() {
 }
 
 // ============================================================================
-// Context Menus (Dynamically Reflects showDestructiveMenus Option)
+// Context Menus (Dynamically Reflects showDestructiveMenus Option + Help)
 // ============================================================================
 
 async function rebuildContextMenus() {
@@ -170,6 +180,12 @@ async function rebuildContextMenus() {
     title: "Auto Sorter Settings...",
     contexts: ["folder_pane"]
   });
+
+  browser.menus.create({
+    id: "open-help",
+    title: "Auto Sorter Help & Guide",
+    contexts: ["folder_pane"]
+  });
 }
 
 browser.storage.onChanged.addListener((changes, areaName) => {
@@ -195,6 +211,11 @@ browser.messages.onNewMailReceived.addListener(async (folder) => {
 browser.menus.onClicked.addListener(async (info) => {
   if (info.menuItemId === "open-options") {
     await browser.runtime.openOptionsPage();
+    return;
+  }
+
+  if (info.menuItemId === "open-help") {
+    await openHelpTab();
     return;
   }
 
@@ -718,7 +739,6 @@ function buildIdentityGraph(allMessages, existingFolderBySkel) {
 }
 
 function resolveMessageIdentity(msg, parsed, existingFolderBySkel, identityGraph) {
-  // 0. Check explicit user-configured Custom Brand Aliases first
   const aliasTarget = matchCustomAlias(msg, parsed);
   if (aliasTarget) {
     const fromDisp = parsed.displayName;

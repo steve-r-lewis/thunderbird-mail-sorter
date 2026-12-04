@@ -88,6 +88,10 @@ async function loadOptions() {
   populateForm({ ...DEFAULT_SETTINGS, ...stored });
 }
 
+document.getElementById("helpBtn").addEventListener("click", async () => {
+  await browser.tabs.create({ url: browser.runtime.getURL("help.html") });
+});
+
 document.getElementById("saveBtn").addEventListener("click", async () => {
   const data = readForm();
   await browser.storage.local.set(data);

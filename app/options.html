@@ -28,9 +28,17 @@
       max-width: 820px;
       margin: 0 auto;
     }
+    .header-row {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      margin-bottom: 6px;
+    }
     h1 {
       font-size: 20px;
-      margin: 0 0 6px 0;
+      margin: 0;
     }
     .subtitle {
       color: var(--muted);
@@ -150,7 +158,10 @@
 </head>
 <body>
   <div class="container">
-    <h1>Auto Hierarchical Sorter — Settings</h1>
+    <div class="header-row">
+      <h1>Auto Hierarchical Sorter — Settings</h1>
+      <button id="helpBtn">Open User Guide &amp; Help</button>
+    </div>
     <p class="subtitle">Configure clustering thresholds, automation behaviour, brand aliases, and protected folders. Changes take effect immediately on save.</p>
 
     <div class="card">

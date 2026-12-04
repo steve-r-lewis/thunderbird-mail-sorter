@@ -1,0 +1,259 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <title>Auto Hierarchical Sorter — User Guide &amp; Help</title>
+  <style>
+    :root {
+      --bg: #f8f9fa;
+      --card: #ffffff;
+      --border: #d8dee4;
+      --text: #1f2328;
+      --muted: #59636e;
+      --accent: #0969da;
+      --accent-soft: #ddf4ff;
+      --warn-bg: #fff8c5;
+      --warn-border: #d4a72c;
+      --code-bg: #f6f8fa;
+    }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      margin: 0;
+      padding: 24px;
+      line-height: 1.55;
+      font-size: 14px;
+    }
+    .container {
+      max-width: 880px;
+      margin: 0 auto;
+    }
+    header {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      margin-bottom: 20px;
+      padding-bottom: 14px;
+      border-bottom: 1px solid var(--border);
+    }
+    h1 {
+      font-size: 22px;
+      margin: 0;
+    }
+    .badge {
+      display: inline-block;
+      background: var(--accent-soft);
+      color: var(--accent);
+      font-weight: 600;
+      font-size: 12px;
+      padding: 3px 10px;
+      border-radius: 999px;
+    }
+    .nav-bar {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin-bottom: 18px;
+    }
+    .nav-bar a {
+      text-decoration: none;
+      background: var(--card);
+      border: 1px solid var(--border);
+      color: var(--text);
+      padding: 6px 12px;
+      border-radius: 6px;
+      font-weight: 600;
+      font-size: 13px;
+    }
+    .nav-bar a:hover {
+      border-color: var(--accent);
+      color: var(--accent);
+    }
+    .card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 18px 22px;
+      margin-bottom: 16px;
+    }
+    h2 {
+      font-size: 16px;
+      margin: 0 0 10px 0;
+      color: var(--text);
+    }
+    h3 {
+      font-size: 14px;
+      margin: 14px 0 6px 0;
+    }
+    p {
+      margin: 0 0 10px 0;
+    }
+    ul, ol {
+      margin: 6px 0 12px 20px;
+      padding: 0;
+    }
+    li {
+      margin-bottom: 6px;
+    }
+    code, pre {
+      font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+      background: var(--code-bg);
+      border: 1px solid var(--border);
+      border-radius: 4px;
+    }
+    code {
+      padding: 1px 5px;
+      font-size: 12.5px;
+    }
+    pre {
+      padding: 10px 12px;
+      overflow-x: auto;
+      font-size: 12.5px;
+      margin: 8px 0;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      margin: 10px 0;
+      font-size: 13px;
+    }
+    th, td {
+      text-align: left;
+      padding: 8px 10px;
+      border: 1px solid var(--border);
+      vertical-align: top;
+    }
+    th {
+      background: var(--code-bg);
+      font-weight: 600;
+    }
+    .callout {
+      background: var(--warn-bg);
+      border-left: 4px solid var(--warn-border);
+      padding: 10px 14px;
+      border-radius: 4px;
+      margin: 10px 0;
+    }
+    button {
+      border: 1px solid var(--border);
+      background: var(--accent);
+      color: #fff;
+      padding: 7px 14px;
+      border-radius: 6px;
+      font-weight: 600;
+      font-size: 13px;
+      cursor: pointer;
+    }
+    button:hover {
+      opacity: 0.92;
+    }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <header>
+      <div>
+        <h1>Auto Hierarchical Sorter — User Guide &amp; Help</h1>
+        <span style="color: var(--muted); font-size: 13px;">Zero-configuration recursive email organisation for Thunderbird</span>
+      </div>
+      <div>
+        <span class="badge">v2.8.0</span>
+        <button id="openSettingsBtn" style="margin-left: 8px;">Open Settings</button>
+      </div>
+    </header>
+
+    <nav class="nav-bar">
+      <a href="#pipeline">1. How Sorting Works</a>
+      <a href="#menus">2. Right-Click Menu Actions</a>
+      <a href="#relays">3. Relays &amp; Brand Aliases</a>
+      <a href="#safety">4. Safety, Dry-Run &amp; Backup</a>
+      <a href="#debugging">5. Viewing Live Logs</a>
+    </nav>
+
+    <section class="card" id="pipeline">
+      <h2>1. How the Multi-Pass Sorting Pipeline Works</h2>
+      <p>When you run <strong>Auto-Sort Folder Tree</strong> on an account or folder, the add-on reads message headers from Thunderbird's local index (without parsing heavy attachments) and executes four stages in sequence:</p>
+      <ol>
+        <li><strong>Subtree Taxonomy Indexing:</strong> Scans all existing subfolders beneath your target root so curated hierarchies are respected automatically (e.g., if <code>Electricfix</code> already sits inside <code>Screwfix</code>, new <code>electricfix.com</code> mail routes straight there).</li>
+        <li><strong>Pass 1A — Canonical Domain &amp; Entity Grouping:</strong> Extracts the root brand from sender addresses (automatically merging TLD variants like <code>.uk</code> and <code>.co.uk</code> as well as hyphen/spelling variants) once a domain reaches <em>Minimum Emails for Brand Folder</em>.</li>
+        <li><strong>Pass 1B — Sender / Local-Part Subfolders:</strong> If a domain has multiple distinct mailboxes (such as <code>me@domain.uk</code> and <code>admin@domain.uk</code>) or resolved relay hosts, creates subfolders (<code>Me</code>, <code>Admin</code>) under the brand folder. Generic prefixes like <code>noreply@</code> skip this step.</li>
+        <li><strong>Pass 2 — Subject Topic Clustering:</strong> Inside each resulting leaf folder, scans for repeating 1- and 2-word subject phrases (such as <code>Newsletter</code>, <code>Receipt</code>, or <code>Generative Training</code>) and groups matching threads into topic subfolders.</li>
+      </ol>
+    </section>
+
+    <section class="card" id="menus">
+      <h2>2. Right-Click Context Menu Reference</h2>
+      <p>Right-click any top-level account header (e.g., <code>you@domain.com (POP3)</code>) or any folder in the folder pane to access:</p>
+      <table>
+        <thead>
+          <tr>
+            <th style="width: 34%;">Menu Item</th>
+            <th>What It Does</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><strong>Auto-Sort Folder Tree (Domain → Sender → Subject)</strong></td>
+            <td>Recursively sorts the selected folder (or the account's Inbox when right-clicking an account header) using your active settings.</td>
+          </tr>
+          <tr>
+            <td><strong>Unsort All Subfolders → Move Mail to Inbox &amp; Delete Empty Folders</strong></td>
+            <td>Walks every non-protected folder deepest-first, moves all messages back into that account's <strong>Inbox</strong>, and deletes empty subfolders.</td>
+          </tr>
+          <tr>
+            <td><strong>Remediation: Mark Folder to Merge Into Another...</strong></td>
+            <td>Marks a stray folder as the source for a two-click consolidation without re-running a full tree sort.</td>
+          </tr>
+          <tr>
+            <td><strong>Remediation: Merge Marked Folder Here &amp; Delete Empty</strong></td>
+            <td>Moves all direct messages and nested subfolders from the marked folder into the right-clicked destination folder, then removes the empty source folder.</td>
+          </tr>
+          <tr>
+            <td><strong>Auto Sorter Settings...</strong></td>
+            <td>Opens the configuration page to adjust thresholds, aliases, relay lists, and safety toggles.</td>
+          </tr>
+          <tr>
+            <td><strong>Auto Sorter Help &amp; Guide</strong></td>
+            <td>Opens this reference guide in a Thunderbird tab.</td>
+          </tr>
+        </tbody>
+      </table>
+    </section>
+
+    <section class="card" id="relays">
+      <h2>3. Handling Platform Relays &amp; Custom Brand Aliases</h2>
+      <p>Third-party webinar, calendar, and membership platforms (such as <code>zoom.us</code>, <code>zohocalendar.com</code>, <code>webcollect.org.uk</code>, <code>eventbrite.com</code>, and <code>patreon.com</code>) send mail on behalf of many different organisations.</p>
+      <ul>
+        <li><strong>Automatic Identity Bridging:</strong> The add-on checks <code>From</code> and <code>To</code> display names as well as unique 2-word subject phrases across your mailbox to link relay hosts (e.g., <code>Om Asnani &lt;no-reply@zoom.us&gt;</code>) back to their parent organisation (<code>Outskill</code>).</li>
+        <li><strong>Explicit Custom Aliases:</strong> In <em>Settings → Custom Brand Aliases</em>, add lines formatted as <code>pattern = Target Folder</code> (for example, <code>om asnani = Outskill</code> or <code>electricfix = Screwfix</code>). Custom aliases always take highest priority over automatic heuristics.</li>
+      </ul>
+    </section>
+
+    <section class="card" id="safety">
+      <h2>4. Safety, Dry-Run Mode &amp; Profile Backup</h2>
+      <ul>
+        <li><strong>Protected System Folders:</strong> <code>Drafts</code>, <code>Sent</code>, <code>Spam</code> (Junk), <code>Deleted</code> (Trash), <code>Templates</code>, <code>Outbox</code>, and <code>Archives</code>—plus any custom names you add in Settings—are strictly excluded from both sorting and unsorting.</li>
+        <li><strong>Dry-Run / Preview Mode:</strong> Enable <em>Dry-Run / Preview Mode</em> in Settings before testing new thresholds. All planned folder creations and message moves are logged to the Debug Console without altering any folders or messages.</li>
+        <li><strong>Hiding Destructive Actions:</strong> Uncheck <em>Show Destructive Right-Click Menu Actions</em> in Settings during everyday use to hide <em>Unsort</em> and <em>Merge &amp; Delete</em> from the context menu.</li>
+      </ul>
+      <div class="callout">
+        <strong>Windows 11 Backup Tip:</strong> Before running bulk operations on a large POP3 mail store, close Thunderbird completely, press <code>Win + R</code>, open <code>%APPDATA%\Thunderbird\Profiles\</code>, and copy your <code>*.default-release</code> folder to an external backup location.
+      </div>
+    </section>
+
+    <section class="card" id="debugging">
+      <h2>5. Viewing Live Logs &amp; Dry-Run Output</h2>
+      <ol>
+        <li>Press <code>Ctrl + Shift + A</code> in Thunderbird to open the <strong>Add-ons Manager</strong>.</li>
+        <li>Click the gear icon (<code>⚙</code>) near the top right and select <strong>Debug Add-ons</strong>.</li>
+        <li>Locate <strong>Auto Hierarchical Sorter</strong> and click <strong>Inspect</strong>, then switch to the <strong>Console</strong> tab to see detailed <code>[AutoSorter]</code> progress and dry-run logs.</li>
+      </ol>
+    </section>
+  </div>
+
+  <script src="help.js"></script>
+</body>
+</html>

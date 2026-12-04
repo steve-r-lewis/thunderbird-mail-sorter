@@ -1,8 +1,8 @@
 {
   "manifest_version": 2,
   "name": "Auto Hierarchical Sorter",
-  "version": "2.7.0",
-  "description": "Recursively auto-sorts or unsorts an entire Thunderbird account or folder tree with a configurable Options UI, custom brand aliases, relay resolution, and folder merge remediation.",
+  "version": "2.8.0",
+  "description": "Recursively auto-sorts or unsorts an entire Thunderbird account or folder tree with a configurable Options UI, built-in Help guide, custom brand aliases, relay resolution, and folder merge remediation.",
   "permissions": [
     "accountsRead",
     "accountsFolders",
