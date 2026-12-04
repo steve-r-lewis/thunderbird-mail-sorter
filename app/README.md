@@ -1,4 +1,11 @@
-# Auto Hierarchical Sorter v3.6.4
+# Auto Hierarchical Sorter v3.6.5
+
+## Release Notes (v3.6.5)
+- **Newsletters keep their own folder:** Mail sent through a newsletter or mailing platform (Substack, Beehiiv, Kajabi, Patreon and others) is filed under the author, e.g. `/Inbox/Grace Blakeley`, instead of a brand that happened to share one subject phrase (previously Grace Blakeley's newsletter landed under Amazon). A relay sender is now linked to another brand only when at least two of its emails, and at least half of them, point at that brand. A phrase that is just the sender's own name, or your own name in `To:`, no longer counts.
+- **Built-in relay platforms:** Common newsletter and bulk-mail platforms are always treated as relays, even if your saved relay list is older.
+- **Cleaner sender names:** "Author from Publication" becomes "Author", and "(via Patreon)" suffixes are dropped.
+- **No more near-duplicate folders:** Folder names that differ only in case, spacing, punctuation or a plural "s" share one folder (e.g. `Grace-Blakeley` / `Grace Blakeley`, `Smallholdings-For-Sale` / `Smallholdingsforsale`). The Filter Exporter also merges duplicate brands.
+- **Safe folder names:** New folder names use plain ASCII letters, digits, spaces, dots, hyphens and underscores, at most 40 characters. Accents are folded, apostrophes dropped, "&" becomes "and", and emoji, flags and brackets are removed. A name with nothing usable left is skipped, so those emails stay where they are.
 
 ## Release Notes (v3.6.4)
 - **Plan-then-execute sort:** The whole run is planned in memory first, every destination folder is created before any email moves, and each email is moved exactly once.

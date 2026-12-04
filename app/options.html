@@ -169,7 +169,7 @@
 <body>
   <div class="container">
     <div class="header-row">
-      <h1>Auto Hierarchical Sorter — Settings (v3.6.4)</h1>
+      <h1>Auto Hierarchical Sorter — Settings (v3.6.5)</h1>
       <div class="btn-group">
         <button id="dashboardBtn">Preview, Filter Exporter &amp; Log</button>
         <button id="helpBtn">User Guide &amp; Help</button>
@@ -338,7 +338,7 @@
         <div class="field">
           <label for="relayDomains">Platform Relay Domains (comma or newline separated)</label>
           <textarea id="relayDomains"></textarea>
-          <small>Domains bypassed in favour of sender display name / subject-bridge resolution (also excluded from Filter Exporter).</small>
+          <small>Services that send on behalf of many authors (newsletter platforms, Zoom, Eventbrite...). Mail from them is filed under the sender's own name, unless most of that sender's emails clearly belong to one of your existing brands. Common platforms (Substack, Beehiiv, Kit/ConvertKit, Ghost, MailerLite, Mailchimp, Kajabi, Circle, Discourse, Shopify, Lemon Squeezy, Patreon, Amazon SES, SendGrid, Mailgun, SparkPost, HubSpot) are always included. Also excluded from the Filter Exporter.</small>
         </div>
         <div class="field">
           <label for="protectedFolders">Custom Protected Folder Names (comma or newline separated)</label>

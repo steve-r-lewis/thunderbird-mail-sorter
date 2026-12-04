@@ -1,5 +1,5 @@
 /**
- * @fileoverview Background service script for Auto Hierarchical Sorter (v3.6.4).
+ * @fileoverview Background service script for Auto Hierarchical Sorter (v3.6.5).
  *
  * ============================================================================
  * ARCHITECTURE & STORAGE SCHEMA OVERVIEW (FOR HUMAN & MACHINE DEVELOPERS)
@@ -141,6 +141,19 @@ const GENERIC_RELAY_DISPLAY_NAMES = new Set([
   "eventbrite", "calendly", "meetup", "patreon", "substack", "beehiiv", "mailchimp",
   "luma", "webcollect", "no reply", "noreply", "do not reply", "donotreply", "notifications"
 ]);
+
+/**
+ * Newsletter / mailing platforms that send on behalf of many different authors.
+ * Always treated as relays, on top of the user's own list (a saved list would
+ * otherwise replace the defaults, so newer platforms would never be recognised).
+ */
+const BUILTIN_RELAY_DOMAINS = [
+  "substack.com", "beehiiv.com", "convertkit.com", "ck.page", "ghost.io",
+  "mailerlite.com", "mlsend.com", "mailchi.mp", "mcsv.net", "mcdlv.net",
+  "kajabimail.com", "kajabimail.net", "circle.so", "discoursemail.com",
+  "shopifyemail.com", "lemonsqueezy-mail.com", "patreon.com", "amazonses.com",
+  "sendgrid.net", "mailgun.org", "sparkpostmail.com", "hubspotemail.net"
+];
 
 /** Two-level country/entity TLDs where the registrable brand sits at `parts[length - 3]`. */
 const MULTI_PART_TLDS = new Set([
@@ -620,7 +633,7 @@ function buildRuntimeConfig(rawSettings) {
     dryRunMode: Boolean(s.dryRunMode),
     showDestructiveMenus: Boolean(s.showDestructiveMenus),
     aliasRules: parseAliasRules(s.customAliases),
-    relayDomains: parseTokenList(s.relayDomains),
+    relayDomains: new Set([...BUILTIN_RELAY_DOMAINS, ...parseTokenList(s.relayDomains)]),
     protectedFolderNames: allProtectedNames,
     ignoredLocalParts: parseTokenList(s.ignoredLocalParts),
     stopWords: parseTokenList(s.stopWords)
@@ -1618,19 +1631,54 @@ function formatTitleTokens(raw) {
  */
 const WINDOWS_RESERVED_NAMES = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])$/i;
 
+const MAX_FOLDER_NAME_LENGTH = 40;
+
+/**
+ * Turns any text into a folder name the local mail store accepts on every OS:
+ * plain ASCII letters, digits, spaces, dots, hyphens and underscores only, at most
+ * MAX_FOLDER_NAME_LENGTH characters (cut at a word boundary). Accents are folded
+ * ("Café" -> "Cafe"), apostrophes dropped ("Kyla's" -> "Kylas"), "&" becomes "and",
+ * and emoji, flags and other punctuation are removed. Returns "" if nothing is left.
+ * @param {string} name
+ * @returns {string}
+ */
 function sanitizeFolderSegment(name) {
   let cleaned = String(name || "")
-    .trim()
-    .replace(/[<>:"\/\\|?*\x00-\x1f]+/g, "")
+    .normalize("NFKD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .replace(/['\u2018\u2019\u201B\u2032`]/g, "")
+    .replace(/&/g, " and ")
+    .replace(/[^A-Za-z0-9 ._-]+/g, " ")
+    .replace(/\s*-[\s-]*/g, "-")
+    .replace(/_{2,}/g, "_")
+    .replace(/\.{2,}/g, ".")
     .replace(/\s+/g, " ")
-    .replace(/^[.\s]+|[.\s]+$/g, "")
-    .slice(0, 64)
-    .trim();
+    .replace(/^[\s.\-_]+|[\s.\-_]+$/g, "");
+  if (cleaned.length > MAX_FOLDER_NAME_LENGTH) {
+    const cut = cleaned.slice(0, MAX_FOLDER_NAME_LENGTH + 1);
+    const lastSep = Math.max(cut.lastIndexOf(" "), cut.lastIndexOf("-"));
+    cleaned = (lastSep >= 20 ? cut.slice(0, lastSep) : cut.slice(0, MAX_FOLDER_NAME_LENGTH))
+      .replace(/[\s.\-_]+$/g, "");
+  }
   if (!cleaned) return "";
   if (WINDOWS_RESERVED_NAMES.test(cleaned)) {
     cleaned = `${cleaned}_Mail`;
   }
   return cleaned;
+}
+
+/**
+ * Comparison key for folder names, so names that differ only in case, spacing,
+ * punctuation or a plural "s" ("Grace-Blakeley" / "Grace Blakeley",
+ * "Smallholdings-For-Sale" / "Smallholdingsforsale", "Viewing" / "Viewings")
+ * land in one folder.
+ * @param {string} name
+ * @returns {string}
+ */
+function folderNameKey(name) {
+  let key = String(name || "").toLowerCase().replace(/[^a-z0-9]/g, "");
+  if (key.length >= 5 && key.endsWith("s") && !key.endsWith("ss")) key = key.slice(0, -1);
+  return key;
 }
 
 function formatCleanFolderTitle(raw) {
@@ -1646,9 +1694,14 @@ function extractDisplayName(headerStr) {
   if (!headerStr) return null;
   const match = headerStr.match(/^"?([^"<]+?)"?\s*<[^>]+>/);
   if (!match) return null;
-  const name = match[1].trim();
+  let name = match[1].trim()
+    .replace(/\s*\((via|on|at)\s[^)]*\)\s*$/i, "")   // "Hang gliderDEV (via Patreon)"
+    .replace(/\s+(via|on)\s+(patreon|substack|linkedin|beehiiv|kajabi)\s*$/i, "");
+  // Substack style "Author from Publication": the author is the stable identity.
+  const fromMatch = name.match(/^(.{3,}?)\s+from\s+(.{3,})$/i);
+  if (fromMatch) name = fromMatch[1].trim();
   if (!name || name.includes("@")) return null;
-  return formatCleanFolderTitle(name);
+  return formatCleanFolderTitle(name) || null;
 }
 
 /**
@@ -1823,39 +1876,84 @@ function extractTwoWordPhrases(subject) {
 // ============================================================================
 
 /**
- * Builds cross-message lookup maps linking third-party relay senders (`zoom.us`,
- * `zohocalendar.com`) back to their true parent organisations via:
- *   1. Direct non-relay sender display names (`displayToBrand`),
- *   2. Unique 2-word subject phrases owned by a single non-relay brand (`subjectPhraseToBrand`), and
- *   3. `To:` recipient display names matching existing folders (e.g. `OUTSKILL <no-reply@zoom.us>`).
+ * True when two display/brand names are the same identity: identical skeletons, or
+ * (for longer names) a one-letter difference. Stricter than `areRelatedBrands`, whose
+ * prefix rule is meant for domains, not free-text display names.
+ * @param {string} a
+ * @param {string} b
+ * @returns {boolean}
+ */
+function isSameIdentityName(a, b) {
+  const skelA = getDomainSkeleton(a);
+  const skelB = getDomainSkeleton(b);
+  if (!skelA || !skelB) return false;
+  if (skelA === skelB) return true;
+  return skelA.length >= 8 && skelB.length >= 8 && editDistance(skelA, skelB) <= 1;
+}
+
+/** Lowercase word set of a name, for checking whether a subject phrase just repeats it. */
+function nameTokens(name) {
+  return new Set(String(name || "").toLowerCase().split(/[^a-z0-9]+/).filter((w) => w.length >= 3));
+}
+
+/** Minimum evidence before a relay sender is filed under another brand's folder. */
+const RELAY_LINK_RULES = {
+  minPhraseSupport: 2,   // a bridging phrase must appear in >= 2 of the brand's own emails
+  minVotes: 2,           // >= 2 of the relay sender's emails must point at the brand
+  minShare: 0.5,         // ... and at least half of them
+  ownerShare: 0.05       // recipient names on > 5% of all mail are the mailbox owner, not a brand
+};
+
+/**
+ * Builds the lookup maps that link relay senders (newsletter platforms, `zoom.us`,
+ * `zohocalendar.com`, ...) back to a parent organisation, using only strong evidence:
+ *   1. `displayToBrand`: a display name used by one non-relay brand at least twice;
+ *   2. per relay sender, votes from subject phrases owned by one non-relay brand and
+ *      from `To:` names matching an existing folder. The sender is linked only when
+ *      enough of its own emails agree (RELAY_LINK_RULES). A single shared phrase, a
+ *      phrase that is just the sender's own name, or the mailbox owner's name in `To:`
+ *      never links a sender. Otherwise the sender keeps its own folder.
  *
  * @param {Object[]} allMessages
  * @param {Map<string, Object>} existingFolderBySkel
  * @returns {{ displayToBrand: Map<string, string>, subjectPhraseToBrand: Map<string, string> }}
  */
 function buildIdentityGraph(allMessages, existingFolderBySkel) {
-  const displayToBrand = new Map();
-  const subjectPhraseToBrand = new Map();
+  const displayBrandCounts = new Map();
   const phraseBrandCounts = new Map();
+
+  const resolveExisting = (brand) => {
+    const skel = getDomainSkeleton(brand);
+    for (const [exSkel, folderObj] of existingFolderBySkel.entries()) {
+      if (areRelatedBrands(skel, exSkel)) return folderObj.name;
+    }
+    return brand;
+  };
+
+  const recipientCounts = new Map();
+  for (const msg of allMessages) {
+    const seen = new Set();
+    for (const r of msg.recipients || []) {
+      const n = extractDisplayName(r);
+      if (!n) continue;
+      const k = getDomainSkeleton(n);
+      if (k && !seen.has(k)) { seen.add(k); recipientCounts.set(k, (recipientCounts.get(k) || 0) + 1); }
+    }
+  }
+  const ownerLimit = Math.max(5, allMessages.length * RELAY_LINK_RULES.ownerShare);
+  const isOwnerName = (n) => (recipientCounts.get(getDomainSkeleton(n)) || 0) > ownerLimit;
 
   for (const msg of allMessages) {
     const parsed = parseAuthorAddress(msg.author || "");
     if (!parsed || isPlatformRelay(parsed.fullDomain)) continue;
+    const resolvedBrand = resolveExisting(parsed.brand);
 
-    const skel = getDomainSkeleton(parsed.brand);
-    let resolvedBrand = parsed.brand;
-    for (const [exSkel, folderObj] of existingFolderBySkel.entries()) {
-      if (areRelatedBrands(skel, exSkel)) {
-        resolvedBrand = folderObj.name;
-        break;
-      }
-    }
-
-    if (parsed.displayName && !isGenericRelayDisplay(parsed.displayName)) {
+    if (parsed.displayName && !isGenericRelayDisplay(parsed.displayName)
+        && !isSameIdentityName(parsed.displayName, resolvedBrand)) {
       const dispKey = parsed.displayName.toLowerCase();
-      if (dispKey !== resolvedBrand.toLowerCase()) {
-        displayToBrand.set(dispKey, resolvedBrand);
-      }
+      if (!displayBrandCounts.has(dispKey)) displayBrandCounts.set(dispKey, new Map());
+      const m = displayBrandCounts.get(dispKey);
+      m.set(resolvedBrand, (m.get(resolvedBrand) || 0) + 1);
     }
 
     for (const phrase of extractTwoWordPhrases(msg.subject)) {
@@ -1866,44 +1964,60 @@ function buildIdentityGraph(allMessages, existingFolderBySkel) {
     }
   }
 
-  for (const [pKey, bMap] of phraseBrandCounts.entries()) {
-    if (bMap.size === 1) {
-      const [onlyBrand] = bMap.keys();
-      subjectPhraseToBrand.set(pKey, onlyBrand);
-    }
+  const displayToBrand = new Map();
+  for (const [dispKey, bMap] of displayBrandCounts.entries()) {
+    if (bMap.size !== 1) continue;
+    const [[brand, count]] = bMap.entries();
+    if (count >= 2) displayToBrand.set(dispKey, brand);
   }
 
+  const subjectPhraseToBrand = new Map();
+  for (const [pKey, bMap] of phraseBrandCounts.entries()) {
+    if (bMap.size !== 1) continue;
+    const [[brand, count]] = bMap.entries();
+    if (count >= RELAY_LINK_RULES.minPhraseSupport) subjectPhraseToBrand.set(pKey, brand);
+  }
+
+  // Votes per relay sender (display name).
+  const relayVotes = new Map(); // dispKey -> { total, votes: Map<brand, n> }
   for (const msg of allMessages) {
     const parsed = parseAuthorAddress(msg.author || "");
     if (!parsed || !isPlatformRelay(parsed.fullDomain) || !parsed.displayName) continue;
     if (isGenericRelayDisplay(parsed.displayName)) continue;
-
     const dispKey = parsed.displayName.toLowerCase();
     if (displayToBrand.has(dispKey)) continue;
+    if (!relayVotes.has(dispKey)) relayVotes.set(dispKey, { total: 0, votes: new Map() });
+    const entry = relayVotes.get(dispKey);
+    entry.total++;
 
-    const recipientNames = (msg.recipients || [])
-      .map(extractDisplayName)
-      .filter((n) => n && !isGenericRelayDisplay(n));
-
-    for (const recName of recipientNames) {
-      const recSkel = getDomainSkeleton(recName);
-      for (const [exSkel, folderObj] of existingFolderBySkel.entries()) {
-        if (areRelatedBrands(recSkel, exSkel)) {
-          displayToBrand.set(dispKey, folderObj.name);
-          break;
-        }
+    let vote = null;
+    for (const recName of (msg.recipients || []).map(extractDisplayName)) {
+      if (!recName || isGenericRelayDisplay(recName) || isOwnerName(recName)) continue;
+      for (const folderObj of existingFolderBySkel.values()) {
+        if (isSameIdentityName(recName, folderObj.name)) { vote = folderObj.name; break; }
       }
-      if (displayToBrand.has(dispKey)) break;
+      if (vote) break;
     }
-
-    if (!displayToBrand.has(dispKey)) {
+    if (!vote) {
+      const senderWords = nameTokens(parsed.displayName);
       for (const phrase of extractTwoWordPhrases(msg.subject)) {
-        const pKey = phrase.toLowerCase();
-        if (subjectPhraseToBrand.has(pKey)) {
-          displayToBrand.set(dispKey, subjectPhraseToBrand.get(pKey));
-          break;
-        }
+        const words = phrase.toLowerCase().split(" ");
+        if (words.some((w) => senderWords.has(w))) continue; // phrase is just the sender's name
+        const brand = subjectPhraseToBrand.get(phrase.toLowerCase());
+        if (brand) { vote = brand; break; }
       }
+    }
+    if (vote) entry.votes.set(vote, (entry.votes.get(vote) || 0) + 1);
+  }
+
+  for (const [dispKey, { total, votes }] of relayVotes.entries()) {
+    let best = null;
+    let bestCount = 0;
+    for (const [brand, n] of votes.entries()) {
+      if (n > bestCount) { best = brand; bestCount = n; }
+    }
+    if (best && bestCount >= RELAY_LINK_RULES.minVotes && bestCount >= total * RELAY_LINK_RULES.minShare) {
+      displayToBrand.set(dispKey, best);
     }
   }
 
@@ -1915,10 +2029,10 @@ function buildIdentityGraph(allMessages, existingFolderBySkel) {
  * in strict priority order:
  *   0. Explicit Custom Brand Alias (`RUNTIME.aliasRules`)
  *   1. Direct non-relay domain
- *   2. Learned relay `displayToBrand` link
- *   3. Unique 2-word `subjectPhraseToBrand` bridge
- *   4. Existing folder match on `From` or `To` display name
- *   5. Clean `From` display name fallback
+ *   2. Relay sender linked to a brand by `buildIdentityGraph` (strong evidence only)
+ *   3. Relay sender whose display name is an existing folder
+ *   4. Relay sender's own display name (e.g. a newsletter author gets their own folder)
+ *   5. Relay without a usable display name: a strongly-owned subject phrase, else the relay brand
  *
  * @param {Object} msg
  * @param {Object} parsed
@@ -1946,42 +2060,23 @@ function resolveMessageIdentity(msg, parsed, existingFolderBySkel, identityGraph
   const fromKey = fromDisp ? fromDisp.toLowerCase() : null;
   const usableFromDisp = fromDisp && !isGenericRelayDisplay(fromDisp);
 
-  if (usableFromDisp && displayToBrand.has(fromKey)) {
-    const orgName = displayToBrand.get(fromKey);
-    const subSender = fromKey !== orgName.toLowerCase() ? formatTitleTokens(fromDisp) : null;
-    return { brand: orgName, localPart: subSender, isAlias: false };
+  if (usableFromDisp) {
+    if (displayToBrand.has(fromKey)) {
+      const orgName = displayToBrand.get(fromKey);
+      const subSender = isSameIdentityName(fromDisp, orgName) ? null : formatTitleTokens(fromDisp);
+      return { brand: orgName, localPart: subSender, isAlias: false };
+    }
+    for (const folderObj of existingFolderBySkel.values()) {
+      if (isSameIdentityName(fromDisp, folderObj.name)) {
+        return { brand: folderObj.name, localPart: null, isAlias: false };
+      }
+    }
+    return { brand: fromDisp, localPart: null, isAlias: false, fromDisplay: true };
   }
 
   for (const phrase of extractTwoWordPhrases(msg.subject)) {
-    const pKey = phrase.toLowerCase();
-    if (subjectPhraseToBrand.has(pKey)) {
-      const orgName = subjectPhraseToBrand.get(pKey);
-      const subSender = usableFromDisp && fromKey !== orgName.toLowerCase()
-        ? formatTitleTokens(fromDisp)
-        : null;
-      return { brand: orgName, localPart: subSender, isAlias: false };
-    }
-  }
-
-  const candidateNames = [
-    usableFromDisp ? fromDisp : null,
-    ...(msg.recipients || []).map(extractDisplayName).filter((n) => n && !isGenericRelayDisplay(n))
-  ].filter(Boolean);
-
-  for (const cand of candidateNames) {
-    const candSkel = getDomainSkeleton(cand);
-    for (const [exSkel, folderObj] of existingFolderBySkel.entries()) {
-      if (areRelatedBrands(candSkel, exSkel)) {
-        const subSender = usableFromDisp && fromKey !== folderObj.name.toLowerCase()
-          ? formatTitleTokens(fromDisp)
-          : null;
-        return { brand: folderObj.name, localPart: subSender, isAlias: false };
-      }
-    }
-  }
-
-  if (usableFromDisp) {
-    return { brand: fromDisp, localPart: null, isAlias: false };
+    const orgName = subjectPhraseToBrand.get(phrase.toLowerCase());
+    if (orgName) return { brand: orgName, localPart: null, isAlias: false };
   }
 
   return { brand: parsed.brand, localPart: parsed.localPart, isAlias: false };
@@ -2440,25 +2535,40 @@ async function runHierarchicalSort(targetRootFolder, options = {}) {
     // Folder tree model: one node per existing folder, plus planned new folders.
     const nodes = new Map();
     const keyOf = (path) => path.toLowerCase();
+    const childrenByName = new Map(); // parent node -> Map(folderNameKey -> child node)
+    function registerChild(node) {
+      if (!node.parent) return;
+      if (!childrenByName.has(node.parent)) childrenByName.set(node.parent, new Map());
+      const byName = childrenByName.get(node.parent);
+      const nameKey = folderNameKey(node.name);
+      if (nameKey && !byName.has(nameKey)) byName.set(nameKey, node);
+    }
     const rootNode = { path: targetRootFolder.path, name: targetRootFolder.name, parent: null, folder: targetRootFolder, depth: 0, isNew: false, stage: null };
     nodes.set(keyOf(rootNode.path), rootNode);
     for (const f of subtreeFolders.slice().sort((a, b) => a.path.length - b.path.length)) {
       if (f.path === targetRootFolder.path) continue;
       const parent = nodes.get(keyOf(f.path.slice(0, f.path.lastIndexOf("/"))));
       if (!parent) continue;
-      nodes.set(keyOf(f.path), { path: f.path, name: f.name, parent, folder: f, depth: parent.depth + 1, isNew: false, stage: null });
+      const node = { path: f.path, name: f.name, parent, folder: f, depth: parent.depth + 1, isNew: false, stage: null };
+      nodes.set(keyOf(f.path), node);
+      registerChild(node);
     }
 
     function childNode(parent, rawName, stage) {
       if (!parent || parent.depth >= RUNTIME.maxFolderDepth) return null;
-      const safeName = sanitizeFolderSegment(rawName) || "Sorted";
+      const safeName = sanitizeFolderSegment(rawName);
+      if (!safeName) return null; // nothing usable left (e.g. only emoji): leave mail where it is
       const lower = safeName.toLowerCase();
       if (RUNTIME.protectedFolderNames.has(lower) || BUILTIN_PROTECTED_NAMES.has(lower) || lower === "inbox") return null;
+      // Reuse a sibling whose name differs only in case/spacing/punctuation/plural.
+      const sibling = childrenByName.get(parent)?.get(folderNameKey(safeName));
+      if (sibling) return sibling;
       const path = `${parent.path}/${safeName}`;
       let node = nodes.get(keyOf(path));
       if (!node) {
         node = { path, name: safeName, parent, folder: null, depth: parent.depth + 1, isNew: true, stage };
         nodes.set(keyOf(path), node);
+        registerChild(node);
       }
       return node;
     }
@@ -2521,9 +2631,14 @@ async function runHierarchicalSort(targetRootFolder, options = {}) {
       let bucketKey = null;
       let existingFolder = null;
       let resolvedName = identity.brand;
+      // A person/newsletter name only joins a folder with the same name, never a
+      // brand that merely starts the same way.
+      const related = identity.fromDisplay
+        ? (otherSkel) => otherSkel === skel || (skel.length >= 8 && otherSkel.length >= 8 && editDistance(skel, otherSkel) <= 1)
+        : (otherSkel) => areRelatedBrands(skel, otherSkel);
 
       for (const [exSkel, folderObj] of existingFolderBySkel.entries()) {
-        if (areRelatedBrands(skel, exSkel)) {
+        if (related(exSkel)) {
           bucketKey = `existing:${folderObj.path}`;
           existingFolder = folderObj;
           resolvedName = folderObj.name;
@@ -2532,7 +2647,7 @@ async function runHierarchicalSort(targetRootFolder, options = {}) {
       }
       if (!bucketKey) {
         for (const [newSkel, canonName] of newBrandSkels.entries()) {
-          if (areRelatedBrands(skel, newSkel)) {
+          if (related(newSkel)) {
             bucketKey = `new:${canonName.toLowerCase()}`;
             resolvedName = canonName;
             if (identity.brand.length < canonName.length) {
@@ -2560,17 +2675,29 @@ async function runHierarchicalSort(targetRootFolder, options = {}) {
     }
 
     // Non-relay domain candidates for the dashboard Filter Exporter
-    const filterCandidates = [];
+    const filterByBrand = new Map();
     for (const bucket of domainBuckets.values()) {
       if (bucket.nonRelayDomains.size === 0) continue;
-      filterCandidates.push({
+      const key = folderNameKey(bucket.brandName);
+      const prev = filterByBrand.get(key);
+      if (prev) {
+        for (const d of bucket.nonRelayDomains) prev.domainSet.add(d);
+        prev.count += bucket.items.length;
+        prev.isAlias = prev.isAlias || bucket.isAlias;
+        continue;
+      }
+      filterByBrand.set(key, {
         brand: bucket.brandName,
-        domains: Array.from(bucket.nonRelayDomains).sort(),
+        domainSet: new Set(bucket.nonRelayDomains),
         count: bucket.items.length,
         isAlias: bucket.isAlias,
         sampleSubjects: bucket.items.slice(0, 3).map((it) => it.msg.subject || "")
       });
     }
+    const filterCandidates = Array.from(filterByBrand.values()).map(({ domainSet, ...rest }) => ({
+      ...rest,
+      domains: Array.from(domainSet).sort()
+    }));
 
     // ---- Pass 1B: local-part / relay sender sub-clustering ----
     const pass1Nodes = new Set();
@@ -2596,7 +2723,7 @@ async function runHierarchicalSort(targetRootFolder, options = {}) {
       }
       const hasMultipleLocals = localGroups.size > 1;
       for (const [localName, localMsgs] of localGroups.entries()) {
-        const existingLocal = nodes.get(keyOf(`${domainNode.path}/${sanitizeFolderSegment(localName)}`));
+        const existingLocal = childrenByName.get(domainNode)?.get(folderNameKey(sanitizeFolderSegment(localName)));
         const wantsFolder = (existingLocal && !existingLocal.isNew) ||
           (hasMultipleLocals && localMsgs.length >= RUNTIME.minLocalPartCount);
         const localNode = wantsFolder ? childNode(domainNode, localName, "Pass 1 (Sender)") : null;
