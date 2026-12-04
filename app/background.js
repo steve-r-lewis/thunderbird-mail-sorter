@@ -1,5 +1,5 @@
 // ============================================================================
-// Auto Hierarchical Sorter & Testing Rollback Utility (WebExtension MV2)
+// Auto Hierarchical Sorter & Fine-Grained Remediation Utility (v2.4.0)
 // ============================================================================
 
 const CONFIG = {
@@ -13,6 +13,8 @@ const MULTI_PART_TLDS = new Set([
   "com.au", "net.au", "org.au", "co.nz", "co.za"
 ]);
 
+// Known third-party platforms/relays whose domain should NOT become a standalone folder
+// unless no parent organisation can be resolved
 const PLATFORM_RELAY_DOMAINS = new Set([
   "zoom.us", "zohocalendar.com", "eventbrite.com", "eventbrite.co.uk",
   "calendly.com", "meetup.com", "webcollect.org.uk", "patreon.com",
@@ -20,7 +22,13 @@ const PLATFORM_RELAY_DOMAINS = new Set([
   "luma-mail.com", "lu.ma"
 ]);
 
-const STRIP_DOMAIN_TOKENS = /(direct|online|group|mail|email|hq|app|uk|global)$/i;
+// Prevent common English words from ever becoming top-level brand folders (e.g. "Or", "Our")
+const INVALID_BRAND_NAMES = new Set([
+  "or", "our", "the", "and", "for", "with", "from", "mail", "email", "info",
+  "admin", "support", "noreply", "no-reply", "news", "newsletter", "team", "user"
+]);
+
+const STRIP_DOMAIN_TOKENS = /(direct|online|group|mail|email|hq|app|uk|global|accounts|calendar)$/i;
 
 const IGNORED_LOCAL_PARTS = new Set([
   "noreply", "no-reply", "donotreply", "do-not-reply",
@@ -31,10 +39,17 @@ const STOP_WORDS = new Set([
   "the", "and", "for", "with", "your", "you", "from", "that", "this", "are",
   "have", "has", "was", "were", "will", "can", "new", "update", "alert",
   "notification", "email", "message", "fwd", "re", "into", "out", "about",
-  "now", "here", "today", "week", "month", "year", "order", "account", "hour", "reminder"
+  "now", "here", "today", "week", "month", "year", "order", "account", "hour",
+  "reminder", "confirmed", "seat", "one", "day", "away", "kicking", "off", "excited"
 ]);
 
-// --- Register Folder Right-Click Context Menus ---
+// State for two-click fine-grained folder merge remediation
+let markedSourceFolder = null;
+
+// ============================================================================
+// Context Menus (Sort, Fine-Grained Merge Remediation, and Testing Rollback)
+// ============================================================================
+
 browser.menus.create({
   id: "auto-sort-tree",
   title: "Auto-Sort Folder Tree (Domain → Sender → Subject)",
@@ -42,7 +57,26 @@ browser.menus.create({
 });
 
 browser.menus.create({
-  id: "auto-sort-separator",
+  id: "sep-1",
+  type: "separator",
+  contexts: ["folder_pane"]
+});
+
+browser.menus.create({
+  id: "merge-mark-source",
+  title: "Remediation: Mark Folder to Merge Into Another...",
+  contexts: ["folder_pane"]
+});
+
+browser.menus.create({
+  id: "merge-into-target",
+  title: "Remediation: Merge Marked Folder Here & Delete Empty",
+  contexts: ["folder_pane"],
+  enabled: false
+});
+
+browser.menus.create({
+  id: "sep-2",
   type: "separator",
   contexts: ["folder_pane"]
 });
@@ -61,42 +95,95 @@ browser.menus.create({
 
 browser.menus.onClicked.addListener(async (info) => {
   if (!info.selectedFolder) return;
-  const root = info.selectedFolder;
+  const target = info.selectedFolder;
 
   if (info.menuItemId === "auto-sort-tree") {
-    console.log(`[AutoSorter] Starting hierarchical sort on "${root.name}" (${root.path})...`);
+    console.log(`[AutoSorter] Starting hierarchical sort on "${target.name}" (${target.path})...`);
     try {
-      await runHierarchicalSort(root);
-      console.log(`[AutoSorter] Completed sort on "${root.name}".`);
+      await runHierarchicalSort(target);
+      console.log(`[AutoSorter] Completed sort on "${target.name}".`);
     } catch (err) {
       console.error("[AutoSorter] Error during sort:", err);
     }
+  } else if (info.menuItemId === "merge-mark-source") {
+    markedSourceFolder = target;
+    await browser.menus.update("merge-into-target", {
+      title: `Remediation: Merge "${target.name}" Here & Delete Empty`,
+      enabled: true
+    });
+    console.log(`[AutoSorter] Marked "${target.path}" for merge. Right-click destination folder next.`);
+  } else if (info.menuItemId === "merge-into-target" && markedSourceFolder) {
+    if (markedSourceFolder.path === target.path) {
+      console.warn("[AutoSorter] Source and destination folders are identical.");
+      return;
+    }
+    try {
+      await mergeFolderIntoTarget(markedSourceFolder, target);
+      markedSourceFolder = null;
+      await browser.menus.update("merge-into-target", {
+        title: "Remediation: Merge Marked Folder Here & Delete Empty",
+        enabled: false
+      });
+    } catch (err) {
+      console.error("[AutoSorter] Merge remediation failed:", err);
+    }
   } else if (info.menuItemId === "rollback-keep-folders") {
-    console.log(`[AutoSorter] Rolling back messages into "${root.name}" (keeping folders)...`);
-    try {
-      await rollbackSubtreeToRoot(root, false);
-      console.log(`[AutoSorter] Rollback complete.`);
-    } catch (err) {
-      console.error("[AutoSorter] Rollback error:", err);
-    }
+    await rollbackSubtreeToRoot(target, false);
   } else if (info.menuItemId === "rollback-delete-folders") {
-    console.log(`[AutoSorter] Rolling back messages into "${root.name}" & removing empty subfolders...`);
-    try {
-      await rollbackSubtreeToRoot(root, true);
-      console.log(`[AutoSorter] Rollback and cleanup complete.`);
-    } catch (err) {
-      console.error("[AutoSorter] Rollback error:", err);
-    }
+    await rollbackSubtreeToRoot(target, true);
   }
 });
 
 // ============================================================================
-// Testing Rollback Utility (Reverses Sort Back Into Selected Target Folder)
+// Fine-Grained Folder Merge Remediation (Preserves Subfolder Structure)
+// ============================================================================
+
+async function mergeFolderIntoTarget(sourceFolder, destParentFolder) {
+  console.log(`[AutoSorter] Merging "${sourceFolder.path}" -> "${destParentFolder.path}"...`);
+
+  // 1. Move any direct root messages from sourceFolder into destParentFolder
+  const directMsgs = await getAllMessagesInFolder(sourceFolder);
+  if (directMsgs.length > 0) {
+    await browser.messages.move(directMsgs.map((m) => m.id), destParentFolder);
+  }
+
+  // 2. Recursively merge child subfolders (so e.g. Om-Asnani moves intact under Outskill)
+  async function mergeChildren(srcParent, dstParent) {
+    const children = await browser.folders.getSubFolders(srcParent, false);
+    for (const child of children) {
+      const dstChild = await getOrCreateChildFolder(dstParent, child.name);
+      const childMsgs = await getAllMessagesInFolder(child);
+      if (childMsgs.length > 0) {
+        await browser.messages.move(childMsgs.map((m) => m.id), dstChild);
+      }
+      await mergeChildren(child, dstChild);
+
+      // Delete child if now empty
+      const remMsgs = await getAllMessagesInFolder(child);
+      const remSubs = await browser.folders.getSubFolders(child, false);
+      if (remMsgs.length === 0 && remSubs.length === 0) {
+        await browser.folders.delete(child);
+      }
+    }
+  }
+
+  await mergeChildren(sourceFolder, destParentFolder);
+
+  // 3. Delete sourceFolder if completely empty
+  const finalMsgs = await getAllMessagesInFolder(sourceFolder);
+  const finalSubs = await browser.folders.getSubFolders(sourceFolder, false);
+  if (finalMsgs.length === 0 && finalSubs.length === 0) {
+    await browser.folders.delete(sourceFolder);
+    console.log(`[AutoSorter] Successfully merged and removed "${sourceFolder.name}".`);
+  }
+}
+
+// ============================================================================
+// Testing Rollback Utility
 // ============================================================================
 
 async function rollbackSubtreeToRoot(targetRootFolder, deleteEmptySubfolders) {
   const allFolders = await collectSubtree(targetRootFolder);
-  // Exclude the target root folder itself; process deepest folders first
   const subFolders = allFolders
     .filter((f) => f.path !== targetRootFolder.path)
     .sort((a, b) => b.path.length - a.path.length);
@@ -107,22 +194,19 @@ async function rollbackSubtreeToRoot(targetRootFolder, deleteEmptySubfolders) {
     const msgs = await getAllMessagesInFolder(sub);
     if (msgs.length > 0) {
       const ids = msgs.map((m) => m.id);
-      console.log(`[AutoSorter] Rollback: Moving ${ids.length} messages from ${sub.path} -> ${targetRootFolder.path}`);
       await browser.messages.move(ids, targetRootFolder);
       totalMoved += ids.length;
     }
   }
 
-  console.log(`[AutoSorter] Rollback moved ${totalMoved} total messages into "${targetRootFolder.name}".`);
+  console.log(`[AutoSorter] Rollback moved ${totalMoved} messages into "${targetRootFolder.name}".`);
 
   if (deleteEmptySubfolders) {
-    // Re-walk deepest-first to delete only folders that are now completely empty
     for (const sub of subFolders) {
       try {
         const remainingMsgs = await getAllMessagesInFolder(sub);
         const remainingChildren = await browser.folders.getSubFolders(sub, false);
         if (remainingMsgs.length === 0 && remainingChildren.length === 0) {
-          console.log(`[AutoSorter] Rollback: Deleting empty folder ${sub.path}`);
           await browser.folders.delete(sub);
         }
       } catch (err) {
@@ -164,11 +248,15 @@ function editDistance(a, b) {
 function areRelatedBrands(skelA, skelB) {
   if (!skelA || !skelB) return false;
   if (skelA === skelB) return true;
-  if (skelA.length >= 6 && skelB.length >= 6) {
+
+  // Support 4+ char root brands (e.g. "zoho" merging "zohoaccounts" / "zohocalendar",
+  // "zoom" merging "zoomwebinarsandevents")
+  const minLen = Math.min(skelA.length, skelB.length);
+  if (minLen >= 4) {
     if (skelA.startsWith(skelB) || skelB.startsWith(skelA)) return true;
-    if (skelA.length >= 8 && skelB.length >= 8 && editDistance(skelA, skelB) <= 1) {
-      return true;
-    }
+  }
+  if (skelA.length >= 8 && skelB.length >= 8 && editDistance(skelA, skelB) <= 1) {
+    return true;
   }
   return false;
 }
@@ -225,6 +313,10 @@ function parseAuthorAddress(author) {
     ? parts[parts.length - 3]
     : parts[parts.length - 2];
 
+  if (!rootName || rootName.length < 2 || INVALID_BRAND_NAMES.has(rootName.toLowerCase())) {
+    return null;
+  }
+
   const brand = formatTitleTokens(rootName);
 
   const cleanLocal = rawLocal
@@ -245,18 +337,58 @@ function parseAuthorAddress(author) {
 }
 
 // ============================================================================
-// Cross-Message Identity Graph (Links Relay Display Names -> True Organisations)
+// Subject Topic Extraction
+// ============================================================================
+
+function extractCandidateTopics(subject) {
+  if (!subject) return [];
+  const cleaned = subject
+    .replace(/^(re|fwd|fw):\s*/gi, "")
+    .replace(/\[[^\]]+\]/g, " ")
+    .replace(/[0-9#]+/g, " ")
+    .replace(/[^\w\s-]/g, " ")
+    .trim();
+
+  const words = cleaned
+    .split(/\s+/)
+    .filter((w) => w.length >= 3 && !STOP_WORDS.has(w.toLowerCase()));
+
+  const candidates = new Set();
+
+  for (const w of words) {
+    candidates.add(w.charAt(0).toUpperCase() + w.slice(1).toLowerCase());
+  }
+
+  for (let i = 0; i < words.length - 1; i++) {
+    const phrase = `${words[i]} ${words[i + 1]}`
+      .split(" ")
+      .map((w) => w.charAt(0).toUpperCase() + w.slice(1).toLowerCase())
+      .join(" ");
+    candidates.add(phrase);
+  }
+
+  return Array.from(candidates);
+}
+
+function extractTwoWordPhrases(subject) {
+  return extractCandidateTopics(subject).filter((t) => t.includes(" "));
+}
+
+// ============================================================================
+// Cross-Message Identity & Subject-Bridge Graph
 // ============================================================================
 
 function buildIdentityGraph(allMessages, existingFolderBySkel) {
-  const displayToBrand = new Map();
+  const displayToBrand = new Map();       // lowercase displayName -> canonical Brand
+  const subjectPhraseToBrand = new Map(); // lowercase 2-word phrase -> canonical Brand
+
+  // Step 1: Index direct (non-relay) senders & their distinctive 2-word subject phrases
+  // e.g. @outskill.com sends "Generative Training" & "Generative Mastermind" -> maps those phrases to "Outskill"
+  const phraseBrandCounts = new Map(); // phrase -> Map<brandName, count>
 
   for (const msg of allMessages) {
     const parsed = parseAuthorAddress(msg.author || "");
-    if (!parsed || isPlatformRelay(parsed.fullDomain) || !parsed.displayName) continue;
-
-    const dispKey = parsed.displayName.toLowerCase();
-    if (dispKey === parsed.brand.toLowerCase()) continue;
+    if (!parsed || isPlatformRelay(parsed.fullDomain)) continue;
 
     const skel = getDomainSkeleton(parsed.brand);
     let resolvedBrand = parsed.brand;
@@ -266,9 +398,32 @@ function buildIdentityGraph(allMessages, existingFolderBySkel) {
         break;
       }
     }
-    displayToBrand.set(dispKey, resolvedBrand);
+
+    if (parsed.displayName) {
+      const dispKey = parsed.displayName.toLowerCase();
+      if (dispKey !== resolvedBrand.toLowerCase()) {
+        displayToBrand.set(dispKey, resolvedBrand);
+      }
+    }
+
+    for (const phrase of extractTwoWordPhrases(msg.subject)) {
+      const pKey = phrase.toLowerCase();
+      if (!phraseBrandCounts.has(pKey)) phraseBrandCounts.set(pKey, new Map());
+      const bMap = phraseBrandCounts.get(pKey);
+      bMap.set(resolvedBrand, (bMap.get(resolvedBrand) || 0) + 1);
+    }
   }
 
+  // Only keep subject phrases uniquely owned by a single brand (avoids generic collisions)
+  for (const [pKey, bMap] of phraseBrandCounts.entries()) {
+    if (bMap.size === 1) {
+      const [onlyBrand] = bMap.keys();
+      subjectPhraseToBrand.set(pKey, onlyBrand);
+    }
+  }
+
+  // Step 2: Link relay senders via To: recipients OR shared subject phrases
+  // e.g. "Om Asnani <no-reply@zoom.us>" has subject "Generative AI Training" -> links "Om Asnani" to "Outskill"!
   for (const msg of allMessages) {
     const parsed = parseAuthorAddress(msg.author || "");
     if (!parsed || !isPlatformRelay(parsed.fullDomain) || !parsed.displayName) continue;
@@ -276,6 +431,7 @@ function buildIdentityGraph(allMessages, existingFolderBySkel) {
     const dispKey = parsed.displayName.toLowerCase();
     if (displayToBrand.has(dispKey)) continue;
 
+    // 2a. Check To: recipient display names against existing folders
     const recipientNames = (msg.recipients || []).map(extractDisplayName).filter(Boolean);
     for (const recName of recipientNames) {
       const recSkel = getDomainSkeleton(recName);
@@ -287,25 +443,52 @@ function buildIdentityGraph(allMessages, existingFolderBySkel) {
       }
       if (displayToBrand.has(dispKey)) break;
     }
+
+    // 2b. Check if this relay email's subject shares a 2-word phrase with a known brand
+    if (!displayToBrand.has(dispKey)) {
+      for (const phrase of extractTwoWordPhrases(msg.subject)) {
+        const pKey = phrase.toLowerCase();
+        if (subjectPhraseToBrand.has(pKey)) {
+          displayToBrand.set(dispKey, subjectPhraseToBrand.get(pKey));
+          break;
+        }
+      }
+    }
   }
 
-  return displayToBrand;
+  return { displayToBrand, subjectPhraseToBrand };
 }
 
-function resolveMessageIdentity(msg, parsed, existingFolderBySkel, displayToBrand) {
+function resolveMessageIdentity(msg, parsed, existingFolderBySkel, identityGraph) {
+  const { displayToBrand, subjectPhraseToBrand } = identityGraph;
+
   if (!isPlatformRelay(parsed.fullDomain)) {
-    return { brand: parsed.brand, localPart: parsed.localPart, isRelayResolved: false };
+    return { brand: parsed.brand, localPart: parsed.localPart };
   }
 
   const fromDisp = parsed.displayName;
   const fromKey = fromDisp ? fromDisp.toLowerCase() : null;
 
+  // 1. Learned Display Name -> Organisation link (e.g. "Om Asnani" -> "Outskill")
   if (fromKey && displayToBrand.has(fromKey)) {
     const orgName = displayToBrand.get(fromKey);
     const subSender = fromKey !== orgName.toLowerCase() ? formatTitleTokens(fromDisp) : null;
-    return { brand: orgName, localPart: subSender, isRelayResolved: true };
+    return { brand: orgName, localPart: subSender };
   }
 
+  // 2. Direct subject-phrase match to a known brand
+  for (const phrase of extractTwoWordPhrases(msg.subject)) {
+    const pKey = phrase.toLowerCase();
+    if (subjectPhraseToBrand.has(pKey)) {
+      const orgName = subjectPhraseToBrand.get(pKey);
+      const subSender = fromKey && fromKey !== orgName.toLowerCase()
+        ? formatTitleTokens(fromDisp)
+        : null;
+      return { brand: orgName, localPart: subSender };
+    }
+  }
+
+  // 3. Check From & To display names against existing subtree folders
   const candidateNames = [
     fromDisp,
     ...(msg.recipients || []).map(extractDisplayName)
@@ -318,16 +501,18 @@ function resolveMessageIdentity(msg, parsed, existingFolderBySkel, displayToBran
         const subSender = fromKey && fromKey !== folderObj.name.toLowerCase()
           ? formatTitleTokens(fromDisp)
           : null;
-        return { brand: folderObj.name, localPart: subSender, isRelayResolved: true };
+        return { brand: folderObj.name, localPart: subSender };
       }
     }
   }
 
-  if (fromDisp) {
-    return { brand: fromDisp, localPart: null, isRelayResolved: true };
+  // 4. Fallback for relay senders without an external org match:
+  //    Use Display Name if meaningful, otherwise fall back to clean brand ("Zoho", "Zoom")
+  if (fromDisp && !INVALID_BRAND_NAMES.has(fromKey)) {
+    return { brand: fromDisp, localPart: null };
   }
 
-  return { brand: parsed.brand, localPart: parsed.localPart, isRelayResolved: false };
+  return { brand: parsed.brand, localPart: parsed.localPart };
 }
 
 // ============================================================================
@@ -371,40 +556,6 @@ async function getOrCreateChildFolder(parentFolder, targetName) {
 }
 
 // ============================================================================
-// Subject Topic Extraction
-// ============================================================================
-
-function extractCandidateTopics(subject) {
-  if (!subject) return [];
-  const cleaned = subject
-    .replace(/^(re|fwd|fw):\s*/gi, "")
-    .replace(/\[[^\]]+\]/g, " ")
-    .replace(/[0-9#]+/g, " ")
-    .replace(/[^\w\s-]/g, " ")
-    .trim();
-
-  const words = cleaned
-    .split(/\s+/)
-    .filter((w) => w.length >= 3 && !STOP_WORDS.has(w.toLowerCase()));
-
-  const candidates = new Set();
-
-  for (const w of words) {
-    candidates.add(w.charAt(0).toUpperCase() + w.slice(1).toLowerCase());
-  }
-
-  for (let i = 0; i < words.length - 1; i++) {
-    const phrase = `${words[i]} ${words[i + 1]}`
-      .split(" ")
-      .map((w) => w.charAt(0).toUpperCase() + w.slice(1).toLowerCase())
-      .join(" ");
-    candidates.add(phrase);
-  }
-
-  return Array.from(candidates);
-}
-
-// ============================================================================
 // Main Hierarchical Sort Pipeline
 // ============================================================================
 
@@ -426,14 +577,15 @@ async function runHierarchicalSort(targetRootFolder) {
     allMessages.push(...msgs);
   }
 
-  const displayToBrand = buildIdentityGraph(allMessages, existingFolderBySkel);
+  const identityGraph = buildIdentityGraph(allMessages, existingFolderBySkel);
 
   console.log(
-    `[AutoSorter] Indexed ${subtreeFolders.length} folders, ${allMessages.length} messages, and ${displayToBrand.size} relay identity links.`
+    `[AutoSorter] Indexed ${subtreeFolders.length} folders, ${allMessages.length} messages, ` +
+    `${identityGraph.displayToBrand.size} sender links, and ${identityGraph.subjectPhraseToBrand.size} subject-brand bridges.`
   );
 
   // ==========================================================================
-  // PASS 1A: Canonical Domain & Relay Entity Grouping
+  // PASS 1A: Canonical Domain & Subject-Bridged Relay Entity Grouping
   // ==========================================================================
   const newBrandSkels = new Map();
   const domainBuckets = new Map();
@@ -442,8 +594,9 @@ async function runHierarchicalSort(targetRootFolder) {
     const parsed = parseAuthorAddress(msg.author || "");
     if (!parsed) continue;
 
-    const identity = resolveMessageIdentity(msg, parsed, existingFolderBySkel, displayToBrand);
+    const identity = resolveMessageIdentity(msg, parsed, existingFolderBySkel, identityGraph);
     const skel = getDomainSkeleton(identity.brand);
+    if (!skel) continue;
 
     let bucketKey = null;
     let existingFolder = null;
@@ -463,6 +616,11 @@ async function runHierarchicalSort(targetRootFolder) {
         if (areRelatedBrands(skel, newSkel)) {
           bucketKey = `new:${canonName.toLowerCase()}`;
           resolvedName = canonName;
+          // Prefer the shorter canonical root name (e.g. "Zoho" over "Zohoaccounts", "Zoom" over "Zoom Webinars...")
+          if (identity.brand.length < canonName.length) {
+            newBrandSkels.set(newSkel, identity.brand);
+            resolvedName = identity.brand;
+          }
           break;
         }
       }
@@ -475,6 +633,8 @@ async function runHierarchicalSort(targetRootFolder) {
 
     if (!domainBuckets.has(bucketKey)) {
       domainBuckets.set(bucketKey, { existingFolder, brandName: resolvedName, items: [] });
+    } else if (!existingFolder && resolvedName.length < domainBuckets.get(bucketKey).brandName.length) {
+      domainBuckets.get(bucketKey).brandName = resolvedName;
     }
     domainBuckets.get(bucketKey).items.push({ msg, localPart: identity.localPart });
   }

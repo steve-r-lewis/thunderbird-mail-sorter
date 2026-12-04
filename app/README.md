@@ -1,10 +1,10 @@
-# Auto Hierarchical Sorter & Testing Rollback (v2.3.0)
+# Auto Hierarchical Sorter & Remediation Utility (v2.4.0)
 
-## Context Menu Actions (Right-Click Any Folder)
-1. **Auto-Sort Folder Tree (Domain → Sender → Subject):** Recursively sorts the target folder using subtree taxonomy indexing, platform relay identity linking, domain/local-part grouping, and subject topic clustering.
-2. **Testing Rollback: Move All Subfolder Mail Here (Keep Empty Folders):** Flattens all messages from any subfolders back into the right-clicked root folder while preserving your folder skeleton.
-3. **Testing Rollback: Move All Subfolder Mail Here & Delete Empty Subfolders:** Moves all subfolder messages back into the right-clicked root folder and removes any folders that are now empty (deepest-first).
+## What's New in v2.4.0
+1. **Subject-Bridged Relay Resolution:** Links third-party webinar/calendar relays (`zoom.us`, `zohocalendar.com`) back to the true parent organisation (`Outskill`) when they share distinctive subject topics (such as `Generative Training` or `Generative Mastermind`)—even when the individual host (`Om Asnani`) doesn't email from the main domain.
+2. **4-Character Brand-Family Unification:** Automatically merges `Zoho`, `Zohoaccounts`, and `Zohocalendar` under `Zoho`, and `Zoom` + `Zoom Webinars and Events` under `Zoom`.
+3. **Fine-Grained Folder Merge Remediation:** Right-click any stray folder -> **Remediation: Mark Folder to Merge Into Another...**, then right-click the destination folder -> **Remediation: Merge Marked Folder Here & Delete Empty** to consolidate folders (including nested subfolders) in two clicks without re-running the whole tree.
 
 ## Installation on Windows 11
-1. Rename `auto-hierarchical-sorter-v2.3.zip` to `auto-hierarchical-sorter-v2.3.xpi`.
+1. Rename `auto-hierarchical-sorter-v2.4.zip` to `auto-hierarchical-sorter-v2.4.xpi`.
 2. In Thunderbird (`Ctrl + Shift + A` -> **Extensions** -> gear icon `⚙`), choose **Install Add-on From File...** and select the `.xpi` file.
