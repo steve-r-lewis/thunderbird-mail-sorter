@@ -1,5 +1,5 @@
 /**
- * @fileoverview Background service script for Auto Hierarchical Sorter (v3.6.2).
+ * @fileoverview Background service script for Auto Hierarchical Sorter (v3.6.3).
  *
  * ============================================================================
  * ARCHITECTURE & STORAGE SCHEMA OVERVIEW (FOR HUMAN & MACHINE DEVELOPERS)
@@ -625,7 +625,18 @@ async function reloadSettingsAndMenus() {
  * folder rows (`selectedFolder`).
  * @returns {Promise<void>}
  */
-async function rebuildContextMenus() {
+let menuRebuildQueue = Promise.resolve();
+
+function rebuildContextMenus() {
+  menuRebuildQueue = menuRebuildQueue
+    .then(() => executeRebuildContextMenus())
+    .catch((err) => {
+      console.error("[AutoSorter] Failed to rebuild context menus:", err);
+    });
+  return menuRebuildQueue;
+}
+
+async function executeRebuildContextMenus() {
   await browser.menus.removeAll();
 
   browser.menus.create({
@@ -981,8 +992,6 @@ async function executeUndoLastSort() {
     );
   } catch (err) {
     await reportIssue("Error", journal.rootPath, "Undo Last Sort encountered an error", err);
-  } catch (stageErr) {
-    await reportIssue("Error", targetRootFolder.path, `Hierarchical sort failed during [${currentStage}]`, stageErr);
   } finally {
     setStatusBadge(false);
   }
