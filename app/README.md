@@ -1,10 +1,7 @@
-# Auto Hierarchical Sorter & Remediation Utility (v2.4.0)
+# Auto Hierarchical Sorter, Inbox Unsort & Remediation (v2.5.0)
 
-## What's New in v2.4.0
-1. **Subject-Bridged Relay Resolution:** Links third-party webinar/calendar relays (`zoom.us`, `zohocalendar.com`) back to the true parent organisation (`Outskill`) when they share distinctive subject topics (such as `Generative Training` or `Generative Mastermind`)—even when the individual host (`Om Asnani`) doesn't email from the main domain.
-2. **4-Character Brand-Family Unification:** Automatically merges `Zoho`, `Zohoaccounts`, and `Zohocalendar` under `Zoho`, and `Zoom` + `Zoom Webinars and Events` under `Zoom`.
-3. **Fine-Grained Folder Merge Remediation:** Right-click any stray folder -> **Remediation: Mark Folder to Merge Into Another...**, then right-click the destination folder -> **Remediation: Merge Marked Folder Here & Delete Empty** to consolidate folders (including nested subfolders) in two clicks without re-running the whole tree.
-
-## Installation on Windows 11
-1. Rename `auto-hierarchical-sorter-v2.4.zip` to `auto-hierarchical-sorter-v2.4.xpi`.
-2. In Thunderbird (`Ctrl + Shift + A` -> **Extensions** -> gear icon `⚙`), choose **Install Add-on From File...** and select the `.xpi` file.
+## Context Menu Actions (Right-Click Any Folder)
+1. **Auto-Sort Folder Tree (Domain → Sender → Subject):** Recursively sorts the selected folder tree using subtree taxonomy indexing, relay identity linking, domain/local-part grouping, and subject topic clustering.
+2. **Unsort Domain Folder → Move All Mail to Inbox & Delete Empty Folders:** Moves every email from the selected domain folder and all of its nested subfolders back into that account's **Inbox**, then deletes any now-empty subfolders and the empty domain folder itself.
+3. **Remediation: Mark Folder to Merge Into Another... / Merge Marked Folder Here & Delete Empty:** Two-click consolidation of any folder (including nested subfolders) into a target folder.
+4. **Testing Rollback:** Moves subfolder mail back to the right-clicked root folder (keeping or deleting empty subfolders).

@@ -1,8 +1,8 @@
 {
   "manifest_version": 2,
   "name": "Auto Hierarchical Sorter",
-  "version": "2.4.0",
-  "description": "Recursively auto-sorts Thunderbird folders with brand-family unification, subject-bridged relay identity linking, and fine-grained folder merge remediation.",
+  "version": "2.5.0",
+  "description": "Recursively auto-sorts Thunderbird folders, unsorts a domain folder tree back into the account Inbox while deleting empty subfolders, and provides folder merge remediation.",
   "permissions": [
     "accountsRead",
     "accountsFolders",

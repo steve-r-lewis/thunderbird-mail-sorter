@@ -1,5 +1,5 @@
 // ============================================================================
-// Auto Hierarchical Sorter & Fine-Grained Remediation Utility (v2.4.0)
+// Auto Hierarchical Sorter, Inbox Unsort & Fine-Grained Remediation (v2.5.0)
 // ============================================================================
 
 const CONFIG = {
@@ -13,8 +13,6 @@ const MULTI_PART_TLDS = new Set([
   "com.au", "net.au", "org.au", "co.nz", "co.za"
 ]);
 
-// Known third-party platforms/relays whose domain should NOT become a standalone folder
-// unless no parent organisation can be resolved
 const PLATFORM_RELAY_DOMAINS = new Set([
   "zoom.us", "zohocalendar.com", "eventbrite.com", "eventbrite.co.uk",
   "calendly.com", "meetup.com", "webcollect.org.uk", "patreon.com",
@@ -22,7 +20,6 @@ const PLATFORM_RELAY_DOMAINS = new Set([
   "luma-mail.com", "lu.ma"
 ]);
 
-// Prevent common English words from ever becoming top-level brand folders (e.g. "Or", "Our")
 const INVALID_BRAND_NAMES = new Set([
   "or", "our", "the", "and", "for", "with", "from", "mail", "email", "info",
   "admin", "support", "noreply", "no-reply", "news", "newsletter", "team", "user"
@@ -43,16 +40,21 @@ const STOP_WORDS = new Set([
   "reminder", "confirmed", "seat", "one", "day", "away", "kicking", "off", "excited"
 ]);
 
-// State for two-click fine-grained folder merge remediation
 let markedSourceFolder = null;
 
 // ============================================================================
-// Context Menus (Sort, Fine-Grained Merge Remediation, and Testing Rollback)
+// Context Menus
 // ============================================================================
 
 browser.menus.create({
   id: "auto-sort-tree",
   title: "Auto-Sort Folder Tree (Domain → Sender → Subject)",
+  contexts: ["folder_pane"]
+});
+
+browser.menus.create({
+  id: "unsort-domain-to-inbox",
+  title: "Unsort Domain Folder → Move All Mail to Inbox & Delete Empty Folders",
   contexts: ["folder_pane"]
 });
 
@@ -105,6 +107,14 @@ browser.menus.onClicked.addListener(async (info) => {
     } catch (err) {
       console.error("[AutoSorter] Error during sort:", err);
     }
+  } else if (info.menuItemId === "unsort-domain-to-inbox") {
+    console.log(`[AutoSorter] Unsorting "${target.name}" (${target.path}) back into account Inbox...`);
+    try {
+      await unsortDomainFolderToInbox(target);
+      console.log(`[AutoSorter] Completed unsort of "${target.name}".`);
+    } catch (err) {
+      console.error("[AutoSorter] Error during unsort:", err);
+    }
   } else if (info.menuItemId === "merge-mark-source") {
     markedSourceFolder = target;
     await browser.menus.update("merge-into-target", {
@@ -135,19 +145,89 @@ browser.menus.onClicked.addListener(async (info) => {
 });
 
 // ============================================================================
-// Fine-Grained Folder Merge Remediation (Preserves Subfolder Structure)
+// Inbox Unsort Utility (Moves All Mail in Domain & Subfolders -> Inbox, Prunes Empty)
+// ============================================================================
+
+async function findAccountInbox(accountId) {
+  const account = await browser.accounts.get(accountId, true);
+  if (!account || !account.folders) return null;
+
+  function searchFolders(list) {
+    for (const f of list) {
+      if (f.type === "inbox") return f;
+      if (f.subFolders && f.subFolders.length > 0) {
+        const found = searchFolders(f.subFolders);
+        if (found) return found;
+      }
+    }
+    return null;
+  }
+
+  return searchFolders(account.folders);
+}
+
+async function unsortDomainFolderToInbox(domainFolder) {
+  if (domainFolder.type === "inbox") {
+    console.warn("[AutoSorter] Selected folder is already the Inbox; aborting unsort.");
+    return;
+  }
+
+  const inboxFolder = await findAccountInbox(domainFolder.accountId);
+  if (!inboxFolder) {
+    console.error(`[AutoSorter] Could not locate Inbox for accountId "${domainFolder.accountId}".`);
+    return;
+  }
+
+  // Collect domainFolder and all nested subfolders; sort deepest first for safe deletion
+  const allTreeFolders = await collectSubtree(domainFolder);
+  const deepestFirst = [...allTreeFolders].sort((a, b) => b.path.length - a.path.length);
+
+  let totalMoved = 0;
+
+  // 1. Move all messages from every subfolder and domainFolder itself back into Inbox
+  for (const folder of deepestFirst) {
+    if (folder.path === inboxFolder.path) continue;
+    const msgs = await getAllMessagesInFolder(folder);
+    if (msgs.length > 0) {
+      const ids = msgs.map((m) => m.id);
+      console.log(`[AutoSorter] Unsort: Moving ${ids.length} messages from ${folder.path} -> ${inboxFolder.path}`);
+      await browser.messages.move(ids, inboxFolder);
+      totalMoved += ids.length;
+    }
+  }
+
+  console.log(`[AutoSorter] Unsort moved ${totalMoved} total messages into "${inboxFolder.path}".`);
+
+  // 2. Delete empty subfolders first, then delete domainFolder once completely empty
+  for (const folder of deepestFirst) {
+    if (folder.type === "inbox" || folder.path === inboxFolder.path) continue;
+    try {
+      const remainingMsgs = await getAllMessagesInFolder(folder);
+      const remainingSubs = await browser.folders.getSubFolders(folder, false);
+      if (remainingMsgs.length === 0 && remainingSubs.length === 0) {
+        console.log(`[AutoSorter] Unsort: Deleting empty folder ${folder.path}`);
+        await browser.folders.delete(folder);
+      } else {
+        console.warn(`[AutoSorter] Skipping deletion of ${folder.path} (messages: ${remainingMsgs.length}, subfolders: ${remainingSubs.length}).`);
+      }
+    } catch (err) {
+      console.warn(`[AutoSorter] Could not delete folder ${folder.path}:`, err);
+    }
+  }
+}
+
+// ============================================================================
+// Fine-Grained Folder Merge Remediation
 // ============================================================================
 
 async function mergeFolderIntoTarget(sourceFolder, destParentFolder) {
   console.log(`[AutoSorter] Merging "${sourceFolder.path}" -> "${destParentFolder.path}"...`);
 
-  // 1. Move any direct root messages from sourceFolder into destParentFolder
   const directMsgs = await getAllMessagesInFolder(sourceFolder);
   if (directMsgs.length > 0) {
     await browser.messages.move(directMsgs.map((m) => m.id), destParentFolder);
   }
 
-  // 2. Recursively merge child subfolders (so e.g. Om-Asnani moves intact under Outskill)
   async function mergeChildren(srcParent, dstParent) {
     const children = await browser.folders.getSubFolders(srcParent, false);
     for (const child of children) {
@@ -158,7 +238,6 @@ async function mergeFolderIntoTarget(sourceFolder, destParentFolder) {
       }
       await mergeChildren(child, dstChild);
 
-      // Delete child if now empty
       const remMsgs = await getAllMessagesInFolder(child);
       const remSubs = await browser.folders.getSubFolders(child, false);
       if (remMsgs.length === 0 && remSubs.length === 0) {
@@ -169,7 +248,6 @@ async function mergeFolderIntoTarget(sourceFolder, destParentFolder) {
 
   await mergeChildren(sourceFolder, destParentFolder);
 
-  // 3. Delete sourceFolder if completely empty
   const finalMsgs = await getAllMessagesInFolder(sourceFolder);
   const finalSubs = await browser.folders.getSubFolders(sourceFolder, false);
   if (finalMsgs.length === 0 && finalSubs.length === 0) {
@@ -249,8 +327,6 @@ function areRelatedBrands(skelA, skelB) {
   if (!skelA || !skelB) return false;
   if (skelA === skelB) return true;
 
-  // Support 4+ char root brands (e.g. "zoho" merging "zohoaccounts" / "zohocalendar",
-  // "zoom" merging "zoomwebinarsandevents")
   const minLen = Math.min(skelA.length, skelB.length);
   if (minLen >= 4) {
     if (skelA.startsWith(skelB) || skelB.startsWith(skelA)) return true;
@@ -379,12 +455,9 @@ function extractTwoWordPhrases(subject) {
 // ============================================================================
 
 function buildIdentityGraph(allMessages, existingFolderBySkel) {
-  const displayToBrand = new Map();       // lowercase displayName -> canonical Brand
-  const subjectPhraseToBrand = new Map(); // lowercase 2-word phrase -> canonical Brand
-
-  // Step 1: Index direct (non-relay) senders & their distinctive 2-word subject phrases
-  // e.g. @outskill.com sends "Generative Training" & "Generative Mastermind" -> maps those phrases to "Outskill"
-  const phraseBrandCounts = new Map(); // phrase -> Map<brandName, count>
+  const displayToBrand = new Map();
+  const subjectPhraseToBrand = new Map();
+  const phraseBrandCounts = new Map();
 
   for (const msg of allMessages) {
     const parsed = parseAuthorAddress(msg.author || "");
@@ -414,7 +487,6 @@ function buildIdentityGraph(allMessages, existingFolderBySkel) {
     }
   }
 
-  // Only keep subject phrases uniquely owned by a single brand (avoids generic collisions)
   for (const [pKey, bMap] of phraseBrandCounts.entries()) {
     if (bMap.size === 1) {
       const [onlyBrand] = bMap.keys();
@@ -422,8 +494,6 @@ function buildIdentityGraph(allMessages, existingFolderBySkel) {
     }
   }
 
-  // Step 2: Link relay senders via To: recipients OR shared subject phrases
-  // e.g. "Om Asnani <no-reply@zoom.us>" has subject "Generative AI Training" -> links "Om Asnani" to "Outskill"!
   for (const msg of allMessages) {
     const parsed = parseAuthorAddress(msg.author || "");
     if (!parsed || !isPlatformRelay(parsed.fullDomain) || !parsed.displayName) continue;
@@ -431,7 +501,6 @@ function buildIdentityGraph(allMessages, existingFolderBySkel) {
     const dispKey = parsed.displayName.toLowerCase();
     if (displayToBrand.has(dispKey)) continue;
 
-    // 2a. Check To: recipient display names against existing folders
     const recipientNames = (msg.recipients || []).map(extractDisplayName).filter(Boolean);
     for (const recName of recipientNames) {
       const recSkel = getDomainSkeleton(recName);
@@ -444,7 +513,6 @@ function buildIdentityGraph(allMessages, existingFolderBySkel) {
       if (displayToBrand.has(dispKey)) break;
     }
 
-    // 2b. Check if this relay email's subject shares a 2-word phrase with a known brand
     if (!displayToBrand.has(dispKey)) {
       for (const phrase of extractTwoWordPhrases(msg.subject)) {
         const pKey = phrase.toLowerCase();
@@ -469,14 +537,12 @@ function resolveMessageIdentity(msg, parsed, existingFolderBySkel, identityGraph
   const fromDisp = parsed.displayName;
   const fromKey = fromDisp ? fromDisp.toLowerCase() : null;
 
-  // 1. Learned Display Name -> Organisation link (e.g. "Om Asnani" -> "Outskill")
   if (fromKey && displayToBrand.has(fromKey)) {
     const orgName = displayToBrand.get(fromKey);
     const subSender = fromKey !== orgName.toLowerCase() ? formatTitleTokens(fromDisp) : null;
     return { brand: orgName, localPart: subSender };
   }
 
-  // 2. Direct subject-phrase match to a known brand
   for (const phrase of extractTwoWordPhrases(msg.subject)) {
     const pKey = phrase.toLowerCase();
     if (subjectPhraseToBrand.has(pKey)) {
@@ -488,7 +554,6 @@ function resolveMessageIdentity(msg, parsed, existingFolderBySkel, identityGraph
     }
   }
 
-  // 3. Check From & To display names against existing subtree folders
   const candidateNames = [
     fromDisp,
     ...(msg.recipients || []).map(extractDisplayName)
@@ -506,8 +571,6 @@ function resolveMessageIdentity(msg, parsed, existingFolderBySkel, identityGraph
     }
   }
 
-  // 4. Fallback for relay senders without an external org match:
-  //    Use Display Name if meaningful, otherwise fall back to clean brand ("Zoho", "Zoom")
   if (fromDisp && !INVALID_BRAND_NAMES.has(fromKey)) {
     return { brand: fromDisp, localPart: null };
   }
@@ -616,7 +679,6 @@ async function runHierarchicalSort(targetRootFolder) {
         if (areRelatedBrands(skel, newSkel)) {
           bucketKey = `new:${canonName.toLowerCase()}`;
           resolvedName = canonName;
-          // Prefer the shorter canonical root name (e.g. "Zoho" over "Zohoaccounts", "Zoom" over "Zoom Webinars...")
           if (identity.brand.length < canonName.length) {
             newBrandSkels.set(newSkel, identity.brand);
             resolvedName = identity.brand;
