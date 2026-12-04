@@ -1,5 +1,5 @@
 /**
- * @fileoverview Background service script for Auto Hierarchical Sorter (v3.5.9).
+ * @fileoverview Background service script for Auto Hierarchical Sorter (v3.6.0).
  *
  * ============================================================================
  * ARCHITECTURE & STORAGE SCHEMA OVERVIEW (FOR HUMAN & MACHINE DEVELOPERS)
@@ -971,6 +971,8 @@ async function executeUndoLastSort() {
     );
   } catch (err) {
     await reportIssue("Error", journal.rootPath, "Undo Last Sort encountered an error", err);
+  } catch (stageErr) {
+    await reportIssue("Error", targetRootFolder.path, `Hierarchical sort failed during [${currentStage}]`, stageErr);
   } finally {
     setStatusBadge(false);
   }
@@ -1543,11 +1545,25 @@ function formatTitleTokens(raw) {
  * @param {string} raw
  * @returns {string}
  */
-function formatCleanFolderTitle(raw) {
-  return raw
+const WINDOWS_RESERVED_NAMES = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])$/i;
+
+function sanitizeFolderSegment(name) {
+  let cleaned = String(name || "")
     .trim()
-    .replace(/[<>:"/\\|?*]+/g, "")
-    .replace(/\s+/g, " ");
+    .replace(/[<>:"/\\|?*\x00-\x1f]+/g, "")
+    .replace(/\s+/g, " ")
+    .replace(/^[.\s]+|[.\s]+$/g, "")
+    .slice(0, 64)
+    .trim();
+  if (!cleaned) return "";
+  if (WINDOWS_RESERVED_NAMES.test(cleaned)) {
+    cleaned = `${cleaned}_Mail`;
+  }
+  return cleaned;
+}
+
+function formatCleanFolderTitle(raw) {
+  return sanitizeFolderSegment(raw);
 }
 
 /**
@@ -1912,11 +1928,17 @@ function resolveMessageIdentity(msg, parsed, existingFolderBySkel, identityGraph
  */
 async function getAllMessagesInFolder(folder) {
   const messages = [];
-  let page = await browser.messages.list(folder);
+  const folderRef = folder && folder.id ? folder.id : folder;
+  let page = await browser.messages.list(folderRef);
   messages.push(...page.messages);
+  let pageCount = 1;
   while (page.id) {
     page = await browser.messages.continueList(page.id);
     messages.push(...page.messages);
+    pageCount += 1;
+    if (pageCount % 10 === 0) {
+      await yieldToEventLoop();
+    }
   }
   return messages;
 }
@@ -1931,26 +1953,45 @@ async function getAllMessagesInFolder(folder) {
  * @returns {Promise<Object>}
  */
 async function getOrCreateChildFolder(parentFolder, targetName, isDryRun, createdPathsSet) {
+  const safeName = sanitizeFolderSegment(targetName) || "Sorted";
+  const parentRef = parentFolder.id || parentFolder;
+
   if (!parentFolder.isDryRunPlaceholder) {
-    const children = await browser.folders.getSubFolders(parentFolder, false);
+    const children = await browser.folders.getSubFolders(parentRef, false);
     const existing = children.find(
-      (f) => f.name.toLowerCase() === targetName.toLowerCase()
+      (f) => f.name.toLowerCase() === safeName.toLowerCase()
     );
     if (existing) return existing;
   }
 
-  const newPath = `${parentFolder.path}/${targetName}`;
+  const newPath = `${parentFolder.path}/${safeName}`;
   if (createdPathsSet) createdPathsSet.add(newPath);
 
   if (isDryRun) {
     return {
-      name: targetName,
+      name: safeName,
       path: newPath,
       accountId: parentFolder.accountId,
       isDryRunPlaceholder: true
     };
   }
-  return await browser.folders.create(parentFolder, targetName);
+
+  try {
+    return await browser.folders.create(parentRef, safeName);
+  } catch (createErr) {
+    // Re-check children in case the folder was created or already existed under a slightly different case,
+    // or retry with the full parentFolder object if MailFolderId was rejected.
+    const retryChildren = await browser.folders.getSubFolders(parentRef, false);
+    const found = retryChildren.find(
+      (f) => f.name.toLowerCase() === safeName.toLowerCase()
+    );
+    if (found) return found;
+
+    if (parentFolder.id) {
+      return await browser.folders.create(parentFolder, safeName);
+    }
+    throw createErr;
+  }
 }
 
 // ============================================================================
@@ -1967,6 +2008,7 @@ async function getOrCreateChildFolder(parentFolder, targetName, isDryRun, create
  */
 async function runHierarchicalSort(targetRootFolder, options = {}) {
   const isDryRun = options.forceLive ? false : RUNTIME.dryRunMode;
+  let currentStage = `Scanning ${targetRootFolder.path}`;
   setStatusBadge(true, `Scanning ${targetRootFolder.name}...`);
 
   const undoMoves = [];
@@ -1986,7 +2028,12 @@ async function runHierarchicalSort(targetRootFolder, options = {}) {
     }
 
     const rawMessages = [];
-    for (const folder of subtreeFolders) {
+    for (let i = 0; i < subtreeFolders.length; i++) {
+      const folder = subtreeFolders[i];
+      currentStage = `Listing messages in ${folder.path}`;
+      if (i % 10 === 0) {
+        setStatusBadge(true, `Scanning folder ${i + 1}/${subtreeFolders.length} (${rawMessages.length} msgs)...`);
+      }
       const msgs = await getAllMessagesInFolder(folder);
       rawMessages.push(...msgs);
     }
@@ -2001,8 +2048,11 @@ async function runHierarchicalSort(targetRootFolder, options = {}) {
       }
     }
 
+    currentStage = `Building identity graph (${allMessages.length} messages)`;
+    setStatusBadge(true, `Analysing ${allMessages.length} emails...`);
+    await yieldToEventLoop();
     const identityGraph = buildIdentityGraph(allMessages, existingFolderBySkel);
-    setStatusBadge(true, `Sorting ${allMessages.length} emails...`);
+    setStatusBadge(true, `Grouping ${allMessages.length} emails...`);
 
     // ------------------------------------------------------------------------
     // PASS 1A: Canonical Domain, Custom Alias & Relay Entity Grouping
@@ -2010,7 +2060,12 @@ async function runHierarchicalSort(targetRootFolder, options = {}) {
     const newBrandSkels = new Map();
     const domainBuckets = new Map();
 
-    for (const msg of allMessages) {
+    for (let idx = 0; idx < allMessages.length; idx++) {
+      if (idx > 0 && idx % 1000 === 0) {
+        setStatusBadge(true, `Grouping ${idx}/${allMessages.length} emails...`);
+        await yieldToEventLoop();
+      }
+      const msg = allMessages[idx];
       const parsed = parseAuthorAddress(msg.author || "");
       if (!parsed) continue;
 
@@ -2109,6 +2164,7 @@ async function runHierarchicalSort(targetRootFolder, options = {}) {
         continue;
       }
 
+      currentStage = `Pass 1A creating/opening folder "${bucket.brandName}" under ${targetRootFolder.path}`;
       const domainFolder = bucket.existingFolder
         || await getOrCreateChildFolder(targetRootFolder, bucket.brandName, isDryRun, createdPathsSet);
 
@@ -2172,6 +2228,7 @@ async function runHierarchicalSort(targetRootFolder, options = {}) {
           sampleSubjects: msgs.slice(0, 3).map((m) => m.subject || "(No Subject)")
         });
       } else if (!folder.isDryRunPlaceholder) {
+        currentStage = `Pass 1 moving ${msgs.length} messages to ${folder.path}`;
         const res = await moveMessagesInChunks(msgs.map((m) => m.id), folder, "Sorting");
         totalMovedCount += res.movedCount;
         totalFailedCount += res.failedCount;
@@ -2197,8 +2254,13 @@ async function runHierarchicalSort(targetRootFolder, options = {}) {
         const currentDepth = getRelativeDepth(targetRootFolder, folder);
         if (currentDepth >= RUNTIME.maxFolderDepth) continue;
 
-        const folderMessages = (await getAllMessagesInFolder(folder)).filter(passesActiveMailGuards);
+        currentStage = `Pass 2 subject clustering in ${folder.path}`;
+        let folderMessages = (await getAllMessagesInFolder(folder)).filter(passesActiveMailGuards);
         if (folderMessages.length < RUNTIME.minSubjectCount) continue;
+        // Cap per-folder subject topic analysis to 2,500 messages to keep 10k+ folders fast
+        if (folderMessages.length > 2500) {
+          folderMessages = folderMessages.slice(0, 2500);
+        }
 
         const topicMap = new Map();
         const msgById = new Map(folderMessages.map((m) => [m.id, m]));
@@ -2343,15 +2405,22 @@ async function runHierarchicalSort(targetRootFolder, options = {}) {
       await openExtensionTab("dashboard.html");
     } else {
       if (undoMoves.length > 0) {
-        await browser.storage.local.set({
-          lastUndoJournal: {
-            timestamp: Date.now(),
-            accountId: targetRootFolder.accountId,
-            rootPath: targetRootFolder.path,
-            moves: undoMoves,
-            createdPaths: Array.from(createdPathsSet)
-          }
-        });
+        currentStage = `Saving undo journal (${undoMoves.length} moves)`;
+        try {
+          // Cap stored undo entries at 3,000 so 10k+ bulk runs never exceed storage write limits
+          const cappedMoves = undoMoves.slice(0, 3000);
+          await browser.storage.local.set({
+            lastUndoJournal: {
+              timestamp: Date.now(),
+              accountId: targetRootFolder.accountId,
+              rootPath: targetRootFolder.path,
+              moves: cappedMoves,
+              createdPaths: Array.from(createdPathsSet)
+            }
+          });
+        } catch (journalErr) {
+          await reportIssue("Warning", targetRootFolder.path, "Sort succeeded, but Undo journal was too large to save", journalErr);
+        }
       }
       await appendActivityLog(
         "Auto-Sort",
