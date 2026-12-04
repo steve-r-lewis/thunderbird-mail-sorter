@@ -98,40 +98,41 @@
     <header>
       <div>
         <h1>Auto Hierarchical Sorter — User Guide &amp; Help</h1>
-        <span style="color: var(--muted); font-size: 13px;">Chunked, zero-configuration recursive email organisation for Thunderbird</span>
+        <span style="color: var(--muted); font-size: 13px;">Scheduled, chunked, zero-configuration email organisation for Thunderbird</span>
       </div>
       <div>
-        <span class="badge">v3.1.0</span>
+        <span class="badge">v3.2.0</span>
         <button id="openDashboardBtn" style="margin-left:8px;">Preview &amp; Activity Log</button>
         <button id="openSettingsBtn" style="margin-left:6px;">Open Settings</button>
       </div>
     </header>
 
     <section class="card">
-      <h2>1. Multi-Pass Sorting Pipeline &amp; Chunked POP3 Performance</h2>
-      <ol>
-        <li><strong>Subtree Taxonomy Indexing:</strong> Scans existing nested folders first so curated hierarchies (e.g., <code>Screwfix/Electricfix</code>) are respected automatically.</li>
-        <li><strong>Pass 1A — Canonical Domain, Relay &amp; Alias Grouping:</strong> Groups emails by custom brand alias, subject-bridged platform relay (filtering out generic relay display names like <code>Zoom</code> or <code>Zoho Calendar</code>), or normalized root domain.</li>
-        <li><strong>Pass 1B — Sender / Local-Part Subfolders:</strong> Splits multi-mailbox domains (such as <code>me@</code> and <code>admin@</code>) into subfolders while filtering out machine-generated hash local-parts.</li>
-        <li><strong>Pass 2 — Hardened Subject Topic Clustering:</strong> Strips order IDs, tracking hashes, currencies, and month/timezone noise before clustering repeating 1- and 2-word subject phrases into topic subfolders.</li>
-        <li><strong>Pass 3 — Optional Year Splitting &amp; Chunked Moves:</strong> Subdivides high-volume leaf folders into year subfolders and moves large batches in configurable chunks (default: 250 messages per step) so Thunderbird stays responsive.</li>
-      </ol>
-    </section>
-
-    <section class="card">
-      <h2>2. Visual Dry-Run Preview, Undo &amp; Self-Learning Remediation</h2>
+      <h2>1. Settle Delay &amp; Quiet-Hours Scheduling</h2>
       <ul>
-        <li><strong>Visual Dry-Run Preview:</strong> Enable <em>Dry-Run / Preview Mode</em> in Settings and run Auto-Sort. A visual Preview &amp; Activity Log tab opens showing every planned folder creation and message move, with a one-click <strong>Apply These Changes Now</strong> button.</li>
-        <li><strong>Undo Last Sort:</strong> Click the toolbar icon (or open the Preview &amp; Activity Log tab) and click <strong>Undo Last Sort</strong> to revert every message from the last sort pass back to its exact original folder.</li>
-        <li><strong>Self-Learning Remediation:</strong> When you use <em>Remediation: Mark Folder to Merge Into Another...</em> followed by <em>Merge Marked Folder Here &amp; Delete Empty</em>, the add-on automatically adds <code>source = Target</code> to your Custom Brand Aliases.</li>
+        <li><strong>Debounced Settle Delay:</strong> When new mail arrives across multiple POP3/IMAP accounts, the add-on queues those Inboxes and waits for your configured settle delay (default: <code>20 seconds</code>) after the last arrival before running a single clean pass.</li>
+        <li><strong>Quiet-Hours Window:</strong> When enabled (e.g., <code>09:00</code> to <code>17:30</code>, or overnight like <code>22:00</code> to <code>07:00</code>), incoming mail events queue silently without interrupting active work and flush automatically as soon as quiet hours end—or immediately if you click <strong>Run Queued Inbox(es) Now</strong> in the toolbar popup.</li>
+        <li><strong>Manual Runs Always Immediate:</strong> Right-clicking any folder or account header to run Auto-Sort, Unsort, or Remediation executes immediately regardless of quiet hours.</li>
       </ul>
     </section>
 
     <section class="card">
-      <h2>3. Active Mail Guards &amp; Per-Account Auto-Sort</h2>
+      <h2>2. Multi-Pass Sorting Pipeline &amp; Chunked POP3 Performance</h2>
+      <ol>
+        <li><strong>Subtree Taxonomy Indexing:</strong> Scans existing nested folders first so curated hierarchies (e.g., <code>Screwfix/Electricfix</code>) are respected automatically.</li>
+        <li><strong>Pass 1A — Canonical Domain, Relay &amp; Alias Grouping:</strong> Groups emails by custom brand alias, subject-bridged platform relay, or normalized root domain.</li>
+        <li><strong>Pass 1B — Sender / Local-Part Subfolders:</strong> Splits multi-mailbox domains (such as <code>me@</code> and <code>admin@</code>) into subfolders while filtering out machine-generated hash local-parts.</li>
+        <li><strong>Pass 2 — Hardened Subject Topic Clustering:</strong> Strips order IDs, tracking hashes, currencies, and month/timezone noise before clustering repeating 1- and 2-word subject phrases into topic subfolders.</li>
+        <li><strong>Pass 3 — Optional Year Splitting &amp; Chunked Moves:</strong> Subdivides high-volume leaf folders into year subfolders and moves large batches in configurable chunks (default: 250 messages per step).</li>
+      </ol>
+    </section>
+
+    <section class="card">
+      <h2>3. Visual Dry-Run Preview, Undo &amp; Self-Learning Remediation</h2>
       <ul>
-        <li><strong>Active Mail Guards:</strong> Use <em>Skip Unread Messages</em>, <em>Skip Starred Messages</em>, and <em>Minimum Message Age (Days)</em> in Settings to keep new or flagged emails visible in your Inbox.</li>
-        <li><strong>Per-Account Auto-Sort:</strong> Enable <em>Automatic Sorting When New Mail Arrives</em> and tick specific POP3/IMAP accounts in Settings so only chosen accounts sort automatically on mail fetch.</li>
+        <li><strong>Visual Dry-Run Preview:</strong> Enable <em>Dry-Run / Preview Mode</em> in Settings and run Auto-Sort to inspect every planned folder and move before applying.</li>
+        <li><strong>Undo Last Sort:</strong> Click the toolbar icon (or open the Preview &amp; Activity Log tab) and click <strong>Undo Last Sort</strong> to revert every message from the last sort pass back to its exact original folder.</li>
+        <li><strong>Self-Learning Remediation:</strong> Merging a folder via <em>Remediation: Mark Folder to Merge Into Another...</em> $ightarrow$ <em>Merge Marked Folder Here &amp; Delete Empty</em> automatically appends <code>source = Target</code> to your Custom Brand Aliases.</li>
       </ul>
       <div class="callout">
         <strong>POP3 Disk Housekeeping Tip:</strong> After moving thousands of messages out of a POP3 Inbox, right-click the account or choose <strong>File → Compact Folders</strong> in Thunderbird to reclaim disk space from the underlying <code>mbox</code> files.

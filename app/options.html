@@ -74,7 +74,7 @@
       color: var(--muted);
       font-size: 12px;
     }
-    input[type="number"], textarea {
+    input[type="number"], input[type="time"], textarea {
       border: 1px solid var(--border);
       border-radius: 6px;
       padding: 7px 10px;
@@ -169,13 +169,13 @@
 <body>
   <div class="container">
     <div class="header-row">
-      <h1>Auto Hierarchical Sorter — Settings (v3.1.0)</h1>
+      <h1>Auto Hierarchical Sorter — Settings (v3.2.0)</h1>
       <div class="btn-group">
         <button id="dashboardBtn">Preview &amp; Activity Log</button>
         <button id="helpBtn">User Guide &amp; Help</button>
       </div>
     </div>
-    <p class="subtitle">Configure clustering thresholds, batch chunking, active-mail guards, year splitting, per-account auto-sort, and self-learning brand aliases.</p>
+    <p class="subtitle">Configure clustering thresholds, settle delay &amp; quiet hours, active-mail guards, year splitting, and self-learning brand aliases.</p>
 
     <div class="card">
       <h2>1. Clustering Thresholds, Year Splitting &amp; Performance</h2>
@@ -249,7 +249,7 @@
         <input type="checkbox" id="enableSubjectSplit" />
         <div>
           <label for="enableSubjectSplit">Enable Subject Topic Subfolders (Pass 2)</label>
-          <small>Clusters recurring subject phrases inside leaf folders into topic subfolders (hardened against order codes, dates &amp; generic verbs).</small>
+          <small>Clusters recurring subject phrases inside leaf folders into topic subfolders.</small>
         </div>
       </div>
       <div class="checkbox-row">
@@ -276,7 +276,7 @@
     </div>
 
     <div class="card">
-      <h2>4. Per-Account Automatic Incoming Mail Sorting</h2>
+      <h2>4. Per-Account Automatic Incoming Mail Sorting, Settle Delay &amp; Quiet Hours</h2>
       <div class="checkbox-row">
         <input type="checkbox" id="autoSortIncoming" />
         <div>
@@ -284,6 +284,27 @@
           <small>Select which accounts should auto-sort incoming Inbox mail below (if none are checked, all accounts are eligible when enabled).</small>
         </div>
       </div>
+
+      <div class="grid-2" style="margin-top: 12px; margin-bottom: 12px;">
+        <div class="field">
+          <label for="settleDelaySeconds">Settle Delay After New Mail Arrives (Seconds)</label>
+          <input type="number" id="settleDelaySeconds" min="0" max="3600" />
+          <small>Waits for mail fetches across accounts to settle before sorting (resets if more mail arrives; default: 20s).</small>
+        </div>
+        <div class="field">
+          <label style="display:flex; align-items:center; gap:8px;">
+            <input type="checkbox" id="quietHoursEnabled" style="width:15px; height:15px;" />
+            <span>Enable Quiet Hours Window</span>
+          </label>
+          <div style="display:flex; align-items:center; gap:8px; margin-top:2px;">
+            <input type="time" id="quietHoursStart" />
+            <span>to</span>
+            <input type="time" id="quietHoursEnd" />
+          </div>
+          <small>Defers automatic incoming sorting during active work hours; queued Inboxes sort automatically when quiet hours end.</small>
+        </div>
+      </div>
+
       <div class="account-list" id="accountCheckboxes">
         <span style="color:#59636e;">Loading Thunderbird accounts...</span>
       </div>

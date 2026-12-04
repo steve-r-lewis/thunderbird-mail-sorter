@@ -1,6 +1,5 @@
-# Auto Hierarchical Sorter v3.1.0
+# Auto Hierarchical Sorter v3.2.0
 
-## Hardening & Performance Enhancements in v3.1.0
-1. **Chunked POP3/IMAP Move Execution (`moveMessagesInChunks`):** Splits large batch moves across Sorting, Unsorting, Merging, and Undo into configurable chunks (default: 250 messages per step) with live toolbar status updates and event-loop yields so Thunderbird remains responsive on multi-thousand-message `mbox` folders.
-2. **Hardened Subject Topic Extraction:** Strips `Re:`/`Fwd:` chains, bracketed tags, URLs, invoice/order reference codes (`INV-`, `ORD-`, `#1234`), currency values, ordinal dates (`1st`, `24th`), hex hashes, and duplicate-word phrases (`Steve Steve`) so subject subfolders stay clean and meaningful.
-3. **Hardened Relay & Local-Part Filtering:** Rejects machine-generated hex/UUID local-parts and ignores generic relay platform display names (`Zoom`, `Zoho Calendar`, `Eventbrite`, `Patreon`, `Substack`) during identity resolution.
+## New in v3.2.0
+1. **Debounced Settle Delay (`settleDelaySeconds`, default 20s):** Waits for multi-account mail fetch bursts to finish settling before executing a single clean sort pass.
+2. **Optional Quiet-Hours Window (`quietHoursStart` – `quietHoursEnd`):** Defers automatic incoming sorting during active work hours (or overnight windows) and flushes queued Inboxes automatically as soon as quiet hours end, with a **Run Queued Inbox(es) Now** override button in the toolbar popup.

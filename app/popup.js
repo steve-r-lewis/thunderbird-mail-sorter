@@ -1,14 +1,34 @@
 async function refreshPopup() {
   const state = await browser.runtime.sendMessage({ type: "GET_STATUS" });
   const statusEl = document.getElementById("statusText");
+  const scheduleEl = document.getElementById("scheduleText");
   const lastRunEl = document.getElementById("lastRunText");
   const undoBtn = document.getElementById("undoLastBtn");
   const undoLabel = document.getElementById("undoLabel");
+  const pendingBtn = document.getElementById("runPendingBtn");
+  const pendingLabel = document.getElementById("runPendingLabel");
 
   if (state.isRunning) {
     statusEl.textContent = `Running: ${state.progressText || "Processing..."}`;
+  } else if (state.pendingCount > 0) {
+    statusEl.textContent = `Waiting (${state.pendingReason || "Settle / Quiet Hours"})`;
   } else {
     statusEl.textContent = state.dryRunMode ? "Idle (Dry-Run Mode Active)" : "Idle — Ready";
+  }
+
+  if (state.inQuietHours) {
+    scheduleEl.textContent = `Quiet hours active (${state.quietHoursWindow}) — auto-sort deferred.`;
+  } else if (state.pendingCount > 0 && state.nextRunAt) {
+    scheduleEl.textContent = `Scheduled settle run at ${new Date(state.nextRunAt).toLocaleTimeString()}.`;
+  } else {
+    scheduleEl.textContent = "";
+  }
+
+  if (state.pendingCount > 0 && !state.isRunning) {
+    pendingBtn.style.display = "flex";
+    pendingLabel.textContent = `Run ${state.pendingCount} Queued Inbox(es) Now`;
+  } else {
+    pendingBtn.style.display = "none";
   }
 
   if (state.lastActivity) {
@@ -27,6 +47,11 @@ async function refreshPopup() {
 document.getElementById("openDashboardBtn").addEventListener("click", async () => {
   await browser.runtime.sendMessage({ type: "OPEN_DASHBOARD" });
   window.close();
+});
+
+document.getElementById("runPendingBtn").addEventListener("click", async () => {
+  await browser.runtime.sendMessage({ type: "FLUSH_PENDING_NOW" });
+  await refreshPopup();
 });
 
 document.getElementById("undoLastBtn").addEventListener("click", async () => {

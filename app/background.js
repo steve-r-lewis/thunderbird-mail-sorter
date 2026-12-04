@@ -1,13 +1,10 @@
 // ============================================================================
-// Auto Hierarchical Sorter v3.1.0
-// Enhancements in v3.1.0:
-//   1. Chunked POP3/IMAP message moves with live progress & event-loop yielding
-//   2. Hardened Subject Topic Extraction (strips hex hashes, order/invoice IDs,
-//      currency amounts, URLs, and generic relay boilerplate)
-//   3. Hardened Relay & Local-Part Resolution (ignores generic relay display
-//      names like "Zoom" / "Patreon" / "Eventbrite" during identity bridging,
-//      blocks machine-generated hex/UUID local-parts, and matches multi-word
-//      existing folders cleanly)
+// Auto Hierarchical Sorter v3.2.0
+// Additions in v3.2.0:
+//   - Configurable Settle Delay (debounces multi-account mail fetch bursts)
+//   - Optional Quiet-Hours Window (supports both daytime e.g. 09:00-17:30 and
+//     overnight e.g. 22:00-07:00 windows, auto-flushing when quiet hours end)
+//   - Toolbar Badge & Popup support for queued Inboxes ("Run Queued Now")
 // ============================================================================
 
 const DEFAULT_SETTINGS = {
@@ -24,6 +21,10 @@ const DEFAULT_SETTINGS = {
   enableSubjectSplit: true,
   autoLearnOnMerge: true,
   autoSortIncoming: false,
+  settleDelaySeconds: 20,
+  quietHoursEnabled: false,
+  quietHoursStart: "09:00",
+  quietHoursEnd: "17:30",
   autoSortAccountIds: [],
   dryRunMode: false,
   showDestructiveMenus: true,
@@ -68,8 +69,6 @@ const BUILTIN_PROTECTED_NAMES = new Set([
   "deleted", "deleted items", "trash", "bin", "outbox", "templates", "archives"
 ]);
 
-// Generic display names emitted by relay platforms that should NOT be treated
-// as human hosts or unique organisation identifiers
 const GENERIC_RELAY_DISPLAY_NAMES = new Set([
   "zoom", "zoom video communications", "zoom webinars", "zoho calendar", "zohocalendar",
   "eventbrite", "calendly", "meetup", "patreon", "substack", "beehiiv", "mailchimp",
@@ -88,23 +87,144 @@ let markedSourceFolder = null;
 let isRunning = false;
 let progressText = "";
 
-function setStatusBadge(running, text = "") {
-  isRunning = running;
-  progressText = text;
-  if (running) {
+// Settle delay & quiet-hours scheduler state
+const pendingInboxFolders = new Map(); // folderPath -> MailFolder
+let settleTimerId = null;
+let nextRunAt = null;
+let pendingReason = "";
+
+function updateBadgeState() {
+  if (isRunning) {
     browser.browserAction.setBadgeText({ text: "..." });
     browser.browserAction.setBadgeBackgroundColor({ color: "#0969da" });
+  } else if (pendingInboxFolders.size > 0) {
+    browser.browserAction.setBadgeText({ text: String(pendingInboxFolders.size) });
+    browser.browserAction.setBadgeBackgroundColor({ color: "#9a6700" });
   } else {
     browser.browserAction.setBadgeText({ text: "" });
   }
 }
 
-// Yields briefly between chunks so Thunderbird's UI thread never freezes on large POP3 mbox moves
+function setStatusBadge(running, text = "") {
+  isRunning = running;
+  progressText = text;
+  updateBadgeState();
+}
+
+function parseTimeToMinutes(hhmm, fallbackMinutes) {
+  if (!hhmm || typeof hhmm !== "string") return fallbackMinutes;
+  const parts = hhmm.split(":");
+  if (parts.length !== 2) return fallbackMinutes;
+  const h = parseInt(parts[0], 10);
+  const m = parseInt(parts[1], 10);
+  if (Number.isNaN(h) || Number.isNaN(m)) return fallbackMinutes;
+  return h * 60 + m;
+}
+
+// Checks whether a Date falls inside the configured quiet-hours window
+// (handles both same-day e.g. 09:00-17:30 and overnight e.g. 22:00-07:00)
+function isWithinQuietHours(now = new Date()) {
+  if (!RUNTIME.quietHoursEnabled) return false;
+  const startMin = parseTimeToMinutes(RUNTIME.quietHoursStart, 9 * 60);
+  const endMin = parseTimeToMinutes(RUNTIME.quietHoursEnd, 17 * 60 + 30);
+  if (startMin === endMin) return false;
+
+  const curMin = now.getHours() * 60 + now.getMinutes();
+  if (startMin < endMin) {
+    return curMin >= startMin && curMin < endMin;
+  }
+  // Overnight wrap (e.g. 22:00 -> 07:00)
+  return curMin >= startMin || curMin < endMin;
+}
+
+// Computes milliseconds until quiet hours end
+function msUntilQuietHoursEnd(now = new Date()) {
+  const endMin = parseTimeToMinutes(RUNTIME.quietHoursEnd, 17 * 60 + 30);
+  const endTarget = new Date(now.getTime());
+  endTarget.setHours(Math.floor(endMin / 60), endMin % 60, 5, 0);
+  if (endTarget.getTime() <= now.getTime()) {
+    endTarget.setDate(endTarget.getDate() + 1);
+  }
+  return Math.max(5000, endTarget.getTime() - now.getTime());
+}
+
+function clearSettleTimer() {
+  if (settleTimerId !== null) {
+    clearTimeout(settleTimerId);
+    settleTimerId = null;
+  }
+  nextRunAt = null;
+  pendingReason = "";
+}
+
+function schedulePendingInboxFlush() {
+  if (pendingInboxFolders.size === 0) {
+    clearSettleTimer();
+    updateBadgeState();
+    return;
+  }
+
+  if (settleTimerId !== null) {
+    clearTimeout(settleTimerId);
+    settleTimerId = null;
+  }
+
+  const now = new Date();
+  let delayMs = RUNTIME.settleDelaySeconds * 1000;
+
+  if (isWithinQuietHours(now)) {
+    const quietMs = msUntilQuietHoursEnd(now);
+    delayMs = Math.max(delayMs, quietMs);
+    pendingReason = `Quiet hours (${RUNTIME.quietHoursStart}–${RUNTIME.quietHoursEnd})`;
+  } else {
+    pendingReason = `Settling (${RUNTIME.settleDelaySeconds}s)`;
+  }
+
+  nextRunAt = Date.now() + delayMs;
+  updateBadgeState();
+
+  settleTimerId = setTimeout(() => {
+    flushPendingInboxQueue();
+  }, delayMs);
+}
+
+async function flushPendingInboxQueue(ignoreQuietHours = false) {
+  if (pendingInboxFolders.size === 0) {
+    clearSettleTimer();
+    updateBadgeState();
+    return;
+  }
+
+  if (!ignoreQuietHours && isWithinQuietHours(new Date())) {
+    schedulePendingInboxFlush();
+    return;
+  }
+
+  if (isRunning) {
+    // Re-check shortly if a manual sort is currently active
+    settleTimerId = setTimeout(() => flushPendingInboxQueue(ignoreQuietHours), 5000);
+    return;
+  }
+
+  const foldersToProcess = Array.from(pendingInboxFolders.values());
+  pendingInboxFolders.clear();
+  clearSettleTimer();
+  updateBadgeState();
+
+  for (const inboxFolder of foldersToProcess) {
+    try {
+      console.log(`[AutoSorter] Running settled auto-sort on "${inboxFolder.path}"...`);
+      await runHierarchicalSort(inboxFolder);
+    } catch (err) {
+      console.error(`[AutoSorter] Scheduled auto-sort failed on "${inboxFolder.path}":`, err);
+    }
+  }
+}
+
 function yieldToEventLoop() {
   return new Promise((resolve) => setTimeout(resolve, 15));
 }
 
-// Moves an array of message IDs in bounded chunks with live progress updates
 async function moveMessagesInChunks(ids, destFolder, labelPrefix = "Moving") {
   if (!ids || ids.length === 0) return;
   const chunkSize = RUNTIME.moveBatchSize || 250;
@@ -153,6 +273,7 @@ function buildRuntimeConfig(rawSettings) {
   const s = { ...DEFAULT_SETTINGS, ...rawSettings };
   const customProtected = parseTokenList(s.protectedFolders);
   const allProtectedNames = new Set([...BUILTIN_PROTECTED_NAMES, ...customProtected]);
+  const rawDelay = Number(s.settleDelaySeconds);
 
   return {
     minDomainCount: Math.max(1, Number(s.minDomainCount) || 2),
@@ -168,6 +289,10 @@ function buildRuntimeConfig(rawSettings) {
     enableSubjectSplit: Boolean(s.enableSubjectSplit),
     autoLearnOnMerge: Boolean(s.autoLearnOnMerge),
     autoSortIncoming: Boolean(s.autoSortIncoming),
+    settleDelaySeconds: Number.isNaN(rawDelay) ? 20 : Math.max(0, Math.min(3600, rawDelay)),
+    quietHoursEnabled: Boolean(s.quietHoursEnabled),
+    quietHoursStart: s.quietHoursStart || "09:00",
+    quietHoursEnd: s.quietHoursEnd || "17:30",
     autoSortAccountIds: new Set(Array.isArray(s.autoSortAccountIds) ? s.autoSortAccountIds : []),
     dryRunMode: Boolean(s.dryRunMode),
     showDestructiveMenus: Boolean(s.showDestructiveMenus),
@@ -205,6 +330,9 @@ async function reloadSettingsAndMenus() {
   const stored = await browser.storage.local.get(DEFAULT_SETTINGS);
   RUNTIME = buildRuntimeConfig(stored);
   await rebuildContextMenus();
+  if (pendingInboxFolders.size > 0) {
+    schedulePendingInboxFlush();
+  }
 }
 
 // ============================================================================
@@ -293,9 +421,18 @@ browser.runtime.onMessage.addListener(async (msg) => {
       isRunning,
       progressText,
       dryRunMode: RUNTIME.dryRunMode,
+      pendingCount: pendingInboxFolders.size,
+      pendingReason,
+      nextRunAt,
+      inQuietHours: isWithinQuietHours(new Date()),
+      quietHoursWindow: `${RUNTIME.quietHoursStart}–${RUNTIME.quietHoursEnd}`,
       lastActivity: (data.activityLog && data.activityLog[0]) || null,
       undoCount: data.lastUndoJournal?.moves?.length || 0
     };
+  }
+  if (msg.type === "FLUSH_PENDING_NOW") {
+    await flushPendingInboxQueue(true);
+    return { ok: true };
   }
   if (msg.type === "OPEN_DASHBOARD") {
     await openExtensionTab("dashboard.html");
@@ -319,18 +456,16 @@ browser.runtime.onMessage.addListener(async (msg) => {
   }
 });
 
-browser.messages.onNewMailReceived.addListener(async (folder) => {
-  if (!RUNTIME.autoSortIncoming || isRunning) return;
+// Live incoming mail trigger: debounces via settleDelaySeconds and respects quiet hours
+browser.messages.onNewMailReceived.addListener((folder) => {
+  if (!RUNTIME.autoSortIncoming) return;
   if (folder.type !== "inbox") return;
   if (RUNTIME.autoSortAccountIds.size > 0 && !RUNTIME.autoSortAccountIds.has(folder.accountId)) {
     return;
   }
-  console.log(`[AutoSorter] New mail received in "${folder.path}" — running incremental sort...`);
-  try {
-    await runHierarchicalSort(folder);
-  } catch (err) {
-    console.error("[AutoSorter] Incoming auto-sort failed:", err);
-  }
+
+  pendingInboxFolders.set(folder.path, folder);
+  schedulePendingInboxFlush();
 });
 
 browser.menus.onClicked.addListener(async (info) => {
@@ -361,6 +496,7 @@ browser.menus.onClicked.addListener(async (info) => {
         console.warn("[AutoSorter] Cannot sort a protected special folder.");
         return;
       }
+      pendingInboxFolders.delete(targetRoot.path);
       await runHierarchicalSort(targetRoot);
     } catch (err) {
       console.error("[AutoSorter] Error during sort:", err);
@@ -742,13 +878,10 @@ function areRelatedBrands(skelA, skelB) {
   return false;
 }
 
-// Rejects machine-generated hash/UUID local-parts (e.g. "b7f92a8c1e", "reply-88219a")
 function isMachineGeneratedLocalPart(cleanLocal) {
   if (!cleanLocal || cleanLocal.length < 2) return true;
   if (cleanLocal.length > 24) return true;
-  // Pure hex strings >= 6 chars
   if (/^[0-9a-f]{6,}$/i.test(cleanLocal)) return true;
-  // High digit density (more than 35% digits)
   const digitCount = (cleanLocal.match(/\d/g) || []).length;
   if (digitCount / cleanLocal.length > 0.35) return true;
   return false;
@@ -857,18 +990,15 @@ function parseAuthorAddress(author) {
 }
 
 // ============================================================================
-// Hardened Subject Topic Extraction (Filters Order IDs, Hashes, Currency, Dates)
+// Hardened Subject Topic Extraction
 // ============================================================================
 
 function isNoisyTopicToken(word) {
   const lower = word.toLowerCase();
   if (word.length < 3 || word.length > 26) return true;
   if (RUNTIME.stopWords.has(lower)) return true;
-  // Reject tokens containing digits or currency symbols (e.g. "101", "v2", "99gbp")
   if (/[0-9$£€¥%]/.test(word)) return true;
-  // Reject pure hex codes or uppercase tracking abbreviations >= 5 chars (e.g. "ABCDEF", "XYZ12")
   if (/^[0-9a-f]{5,}$/i.test(word)) return true;
-  // Reject ordinal dates (1st, 2nd, 3rd, 24th)
   if (/^\d+(st|nd|rd|th)$/i.test(lower)) return true;
   return false;
 }
@@ -876,15 +1006,11 @@ function isNoisyTopicToken(word) {
 function extractCandidateTopics(subject) {
   if (!subject) return [];
   const cleaned = subject
-    // Strip Re:, Fwd:, FW:, [EXTERNAL], [SPAM], etc.
     .replace(/^((re|fwd|fw)\s*:\s*)+/gi, "")
     .replace(/\[[^\]]+\]/g, " ")
-    // Strip URLs
     .replace(/https?:\/\/\S+/gi, " ")
-    // Strip reference/order/invoice numbers (#12345, INV-2026-01, PO1234)
     .replace(/\b(inv|ord|ref|id|no|case|ticket)[-_#:\s]*[a-z0-9-]+\b/gi, " ")
     .replace(/[#@]\S+/g, " ")
-    // Strip currency amounts (£49.99, $100, €25)
     .replace(/[$£€¥]\s*[0-9.,]+/g, " ")
     .replace(/[^\w\s-]/g, " ")
     .trim();
@@ -900,7 +1026,6 @@ function extractCandidateTopics(subject) {
   }
 
   for (let i = 0; i < words.length - 1; i++) {
-    // Avoid duplicate-word phrases like "Steve Steve"
     if (words[i].toLowerCase() === words[i + 1].toLowerCase()) continue;
     const phrase = `${words[i]} ${words[i + 1]}`
       .split(" ")

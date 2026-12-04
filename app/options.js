@@ -12,6 +12,10 @@ const DEFAULT_SETTINGS = {
   enableSubjectSplit: true,
   autoLearnOnMerge: true,
   autoSortIncoming: false,
+  settleDelaySeconds: 20,
+  quietHoursEnabled: false,
+  quietHoursStart: "09:00",
+  quietHoursEnd: "17:30",
   autoSortAccountIds: [],
   dryRunMode: false,
   showDestructiveMenus: true,
@@ -98,6 +102,11 @@ async function populateForm(settings) {
   document.getElementById("enableSubjectSplit").checked = Boolean(settings.enableSubjectSplit);
   document.getElementById("autoLearnOnMerge").checked = Boolean(settings.autoLearnOnMerge);
   document.getElementById("autoSortIncoming").checked = Boolean(settings.autoSortIncoming);
+  document.getElementById("settleDelaySeconds").value = settings.settleDelaySeconds ?? 20;
+  document.getElementById("quietHoursEnabled").checked = Boolean(settings.quietHoursEnabled);
+  document.getElementById("quietHoursStart").value = settings.quietHoursStart || "09:00";
+  document.getElementById("quietHoursEnd").value = settings.quietHoursEnd || "17:30";
+
   document.getElementById("dryRunMode").checked = Boolean(settings.dryRunMode);
   document.getElementById("showDestructiveMenus").checked = Boolean(settings.showDestructiveMenus);
 
@@ -114,6 +123,8 @@ function readForm() {
   const checkedAccountIds = Array.from(document.querySelectorAll(".acc-checkbox:checked"))
     .map((cb) => cb.value);
 
+  const rawDelay = parseInt(document.getElementById("settleDelaySeconds").value, 10);
+
   return {
     minDomainCount: Math.max(1, parseInt(document.getElementById("minDomainCount").value, 10) || 2),
     minLocalPartCount: Math.max(1, parseInt(document.getElementById("minLocalPartCount").value, 10) || 2),
@@ -128,6 +139,10 @@ function readForm() {
     enableSubjectSplit: document.getElementById("enableSubjectSplit").checked,
     autoLearnOnMerge: document.getElementById("autoLearnOnMerge").checked,
     autoSortIncoming: document.getElementById("autoSortIncoming").checked,
+    settleDelaySeconds: Number.isNaN(rawDelay) ? 20 : Math.max(0, Math.min(3600, rawDelay)),
+    quietHoursEnabled: document.getElementById("quietHoursEnabled").checked,
+    quietHoursStart: document.getElementById("quietHoursStart").value || "09:00",
+    quietHoursEnd: document.getElementById("quietHoursEnd").value || "17:30",
     autoSortAccountIds: checkedAccountIds,
     dryRunMode: document.getElementById("dryRunMode").checked,
     showDestructiveMenus: document.getElementById("showDestructiveMenus").checked,
