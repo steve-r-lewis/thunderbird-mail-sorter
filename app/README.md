@@ -1,4 +1,18 @@
-# Auto Hierarchical Sorter v3.6.6
+# Auto Hierarchical Sorter v3.6.7
+
+## Release Notes (v3.6.7)
+
+From the 3.6.6 Dry-Run (866 new folders, 322 directly under Inbox):
+
+* **Fix — Filter Exporter and personal mail:** a person filed from Gmail, iCloud, Hotmail and similar is now matched by their own address (`From ends with susan.chinnery@gmail.com`), not by `@gmail.com`, which would have tagged everyone's Gmail with one name. Don't import a filter snippet made with 3.6.6.
+* **Sender sub-folders only when they help:** a brand is split by sender only when at least two senders have enough mail each and the brand has at least 10 emails. No more "Grantcardone" with 1 email beside "Grantcardone/Info" with 233.
+* **Cleaner sender folder names:** "no-reply" words and the repeated brand are dropped: `Google/Noreply-Photos` -> `Google/Photos`, `Amazon/Amazon-Offers` -> `Amazon/Offers`, `Google/Googledevelopers-Noreply` -> `Google/Developers`. Names that become the same share a folder; a sender folder you already have keeps its name.
+* **Brand names from "mail" domains:** facebookmail.com signed "Facebook" is Facebook, redditmail.com is Reddit. Royal Mail stays Royal Mail.
+* **Platform live videos with a guest:** "Live video with Mary L Trump and Dean Obeidallah now" goes to the host, Mary L Trump.
+* **A platform's own newsletters go under it:** "Substack Reads" and "The Substack Post" become `Substack/Substack Reads` and `Substack/The Substack Post`.
+* **More filler words ignored as topics:** Number, Item(s), Plus, Improve, Bring, Book, Plan, Save, Exclusive, Register, Special, Feature, Learn, Build, and others.
+* **Names typed in lower case are capitalised:** "amanda phillips" -> "Amanda Phillips".
+
 
 ## Release Notes (v3.6.6)
 

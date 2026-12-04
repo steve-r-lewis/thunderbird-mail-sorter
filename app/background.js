@@ -1,5 +1,5 @@
 /**
- * @fileoverview Background service script for Auto Hierarchical Sorter (v3.6.6).
+ * @fileoverview Background service script for Auto Hierarchical Sorter (v3.6.7).
  *
  * ============================================================================
  * ARCHITECTURE & STORAGE SCHEMA OVERVIEW (FOR HUMAN & MACHINE DEVELOPERS)
@@ -195,6 +195,12 @@ const GENERIC_DOMAIN_WORDS = new Set((
 /** Marketing prefixes on domains ("getpostman.com" is Postman, "trygranola.com" is Granola). */
 const BRAND_PREFIX_RE = /^(get|try|join)(?=[a-z0-9]{5,}$)/;
 
+/** Mail-sending domains named after the brand plus "mail" ("facebookmail.com" is Facebook, when it signs as Facebook). */
+const BRAND_MAIL_SUFFIX_RE = /^([a-z0-9-]{4,}?)-?e?mails?$/;
+
+/** Address words that only say "don't reply", dropped from sender folder names. */
+const NO_REPLY_TOKENS = new Set(["noreply", "donotreply", "dontreply", "mailer", "daemon"]);
+
 /** Corporate/service suffixes stripped when computing a canonical comparison skeleton. */
 const STRIP_DOMAIN_TOKENS = /(direct|online|group|mail|email|hq|app|uk|global|accounts|calendar)$/i;
 
@@ -221,8 +227,14 @@ const BUILTIN_TOPIC_STOP_WORDS = new Set((
   "started starting matters matter read reads reading posted post posts shared share added explore " +
   "discover meet introducing introduce announcing offer fast quick easy back near sent important " +
   "information confirm moment relive missed miss ends ending ended open opens opened wrap try " +
-  "trying help helps love loves still"
+  "trying help helps love loves still " +
+  // 3.6.7: more words that named folders without saying what was in them
+  "number numbers item items plus improve bring colleagues doors book plan save saving exclusive " +
+  "register registered special requested supports feature features learn build happening receive joining"
 ).split(" "));
+
+/** A brand folder needs this many emails before it is split into sender sub-folders. */
+const MIN_SENDER_SPLIT_TOTAL = 10;
 
 /** Thresholds that keep Pass 2 subject sub-folders meaningful. */
 const SUBJECT_SPLIT_RULES = {
@@ -1818,7 +1830,13 @@ function parseAuthorAddress(author) {
   const rootIndex = MULTI_PART_TLDS.has(lastTwo) && parts.length >= 3
     ? parts.length - 3
     : parts.length - 2;
-  const rootName = parts[rootIndex];
+  let rootName = parts[rootIndex];
+  // "facebookmail.com" sent as "Facebook" is Facebook; "royalmail.com" sent as "Royal Mail" stays.
+  const mailSuffix = (rootName || "").match(BRAND_MAIL_SUFFIX_RE);
+  const displayKey = (extractDisplayName(author) || "").toLowerCase().replace(/[^a-z0-9]/g, "");
+  if (mailSuffix && !FREEMAIL_DOMAINS.has(fullDomain) && displayKey === mailSuffix[1].replace(/-/g, "")) {
+    rootName = mailSuffix[1];
+  }
 
   if (!rootName || rootName.length < 2) {
     return null;
@@ -1846,6 +1864,7 @@ function parseAuthorAddress(author) {
     brand,
     localPart,
     fullDomain,
+    address: `${rawLocal}@${fullDomain}`,
     displayName: extractDisplayName(author),
     isFreemail: FREEMAIL_DOMAINS.has(fullDomain)
   };
@@ -2112,6 +2131,54 @@ function relayDisplayIdentity(parsed) {
   return name;
 }
 
+/**
+ * Capitalises a name typed all in lower case ("amanda phillips" -> "Amanda Phillips").
+ * Names with any capital letter are left as their owner wrote them.
+ * @param {string} name
+ * @returns {string}
+ */
+function capitaliseLowerName(name) {
+  if (!name || name !== name.toLowerCase() || !/[a-z]/.test(name)) return name;
+  return name.replace(/(^|[\s'-])([a-z])/g, (m, sep, c) => sep + c.toUpperCase());
+}
+
+/**
+ * Sender folder name from an address's local part, without "no-reply" words and
+ * without the brand repeated: "Noreply-Photos" -> "Photos", "Amazon-Offers" -> "Offers",
+ * "Googledevelopers-Noreply" (Google) -> "Developers". Returns "" when nothing is left.
+ * @param {string} localName Title-cased local part, e.g. "Ads-Account-Noreply".
+ * @param {string} brandName The brand folder it goes under.
+ * @returns {string}
+ */
+function cleanSenderName(localName, brandName) {
+  const brandKeys = new Set([folderNameKey(brandName), getDomainSkeleton(brandName)].filter((k) => k && k.length >= 3));
+  let tokens = String(localName || "").split("-").filter(Boolean);
+  const lower = tokens.map((t) => t.toLowerCase());
+  const keep = [];
+  for (let i = 0; i < tokens.length; i++) {
+    const t = lower[i];
+    if (NO_REPLY_TOKENS.has(t)) continue;
+    if (t === "no" && lower[i + 1] === "reply") { i++; continue; }
+    if (t === "do" && lower[i + 1] === "not" && lower[i + 2] === "reply") { i += 2; continue; }
+    keep.push(tokens[i]);
+  }
+  tokens = [];
+  for (const tok of keep) {
+    const t = tok.toLowerCase();
+    if (brandKeys.has(t) || brandKeys.has(folderNameKey(tok))) continue;
+    let stripped = tok;
+    for (const k of brandKeys) {
+      if (t.startsWith(k) && t.length - k.length >= 3) {
+        const rest = tok.slice(k.length);
+        stripped = rest.charAt(0).toUpperCase() + rest.slice(1).toLowerCase();
+        break;
+      }
+    }
+    tokens.push(stripped);
+  }
+  return tokens.join("-");
+}
+
 /** Subject lines in which a newsletter platform names the author it is notifying about. */
 const PLATFORM_AUTHOR_SUBJECTS = [
   /^live video with (.+?) now\b/i,
@@ -2133,7 +2200,9 @@ function matchAuthorInSubject(subject, authors) {
   for (const re of PLATFORM_AUTHOR_SUBJECTS) {
     const m = (subject || "").match(re);
     if (!m) continue;
-    const named = m[1].trim();
+    let named = m[1].trim();
+    // "Live video with Mary L Trump and Dean Obeidallah now": the first name is the host.
+    if (re === PLATFORM_AUTHOR_SUBJECTS[0]) named = named.split(/\s*(?:,|\band\b|&)\s*/i)[0];
     if (/,|\band\b|&/i.test(named)) return null;
     const words = Array.from(nameTokens(named));
     if (words.length < 2) return null;
@@ -2176,7 +2245,7 @@ function resolveMessageIdentity(msg, parsed, existingFolderBySkel, identityGraph
     // A display name of initials ("SH") says less than the address ("smallholdingsforsale").
     const usableName = parsed.displayName && !isGenericRelayDisplay(parsed.displayName) &&
       !(parsed.localPart && /^[A-Za-z]{1,3}$/.test(parsed.displayName));
-    const person = usableName ? parsed.displayName : parsed.localPart;
+    const person = usableName ? capitaliseLowerName(parsed.displayName) : parsed.localPart;
     if (!person) return null;
     for (const folderObj of existingFolderBySkel.values()) {
       if (isSameIdentityName(person, folderObj.name)) {
@@ -2195,6 +2264,13 @@ function resolveMessageIdentity(msg, parsed, existingFolderBySkel, identityGraph
   const usableFromDisp = Boolean(fromDisp);
 
   if (usableFromDisp) {
+    // The platform's own newsletters ("Substack Reads", "The Substack Post" from substack.com)
+    // go under the platform, one sub-folder each.
+    const platformKey = getDomainSkeleton(parsed.brand);
+    if (platformKey && platformKey.length >= 4 && !isSameIdentityName(fromDisp, parsed.brand) &&
+        Array.from(nameTokens(fromDisp)).some((w) => getDomainSkeleton(w) === platformKey)) {
+      return { brand: parsed.brand, localPart: fromDisp, localFromDisplay: true, isAlias: false };
+    }
     if (displayToBrand.has(fromKey)) {
       const orgName = displayToBrand.get(fromKey);
       const subSender = isSameIdentityName(fromDisp, orgName) ? null : formatTitleTokens(fromDisp);
@@ -2205,7 +2281,7 @@ function resolveMessageIdentity(msg, parsed, existingFolderBySkel, identityGraph
         return { brand: folderObj.name, localPart: null, isAlias: false };
       }
     }
-    return { brand: fromDisp, localPart: null, isAlias: false, fromDisplay: true };
+    return { brand: capitaliseLowerName(fromDisp), localPart: null, isAlias: false, fromDisplay: true };
   }
 
   const author = matchAuthorInSubject(msg.subject, identityGraph.relayAuthors || []);
@@ -2836,9 +2912,11 @@ async function runHierarchicalSort(targetRootFolder, options = {}) {
         domainBuckets.get(bucketKey).brandName = resolvedName;
       }
       const bucketObj = domainBuckets.get(bucketKey);
-      bucketObj.items.push({ msg, localPart: identity.localPart });
+      bucketObj.items.push({ msg, localPart: identity.localPart, localFromDisplay: Boolean(identity.isAlias || identity.localFromDisplay) });
       if (identity.isAlias) bucketObj.isAlias = true;
-      if (!isPlatformRelay(parsed.fullDomain)) bucketObj.nonRelayDomains.add(parsed.fullDomain);
+      // Filter Exporter: a personal mailbox is matched by its full address, never "@gmail.com".
+      if (parsed.isFreemail) bucketObj.nonRelayDomains.add(parsed.address);
+      else if (!isPlatformRelay(parsed.fullDomain)) bucketObj.nonRelayDomains.add(parsed.fullDomain);
     }
 
     // Non-relay domain candidates for the dashboard Filter Exporter
@@ -2894,10 +2972,17 @@ async function runHierarchicalSort(targetRootFolder, options = {}) {
 
       const localGroups = new Map();
       const ungrouped = [];
-      for (const { msg, localPart } of bucket.items) {
+      for (const { msg, localPart, localFromDisplay } of bucket.items) {
         if (!localPart) { ungrouped.push(msg); continue; }
-        if (!localGroups.has(localPart)) localGroups.set(localPart, []);
-        localGroups.get(localPart).push(msg);
+        let name = localPart;
+        if (!localFromDisplay) {
+          // Keep a sender folder that already exists under its old name ("Noreply-Photos").
+          const existingRaw = childrenByName.get(domainNode)?.get(folderNameKey(sanitizeFolderSegment(localPart)));
+          if (!(existingRaw && !existingRaw.isNew)) name = cleanSenderName(localPart, domainNode.name);
+        }
+        if (!name) { ungrouped.push(msg); continue; }
+        if (!localGroups.has(name)) localGroups.set(name, []);
+        localGroups.get(name).push(msg);
       }
       const domainKey = folderNameKey(domainNode.name);
       for (const [localName, localMsgs] of Array.from(localGroups.entries())) {
@@ -2917,11 +3002,19 @@ async function runHierarchicalSort(targetRootFolder, options = {}) {
           for (const msg of localMsgs) assign(msg, otherBrand, "Pass 1 (Domain)");
         }
       }
-      const hasMultipleLocals = localGroups.size > 1;
+      // Split by sender only when it separates something: at least two senders with
+      // enough mail each, in a brand folder big enough to need it.
+      let remaining = ungrouped.length;
+      let qualifying = 0;
+      for (const localMsgs of localGroups.values()) {
+        remaining += localMsgs.length;
+        if (localMsgs.length >= minNewSender) qualifying++;
+      }
+      const splitBySender = qualifying >= 2 && remaining >= MIN_SENDER_SPLIT_TOTAL;
       for (const [localName, localMsgs] of localGroups.entries()) {
         const existingLocal = childrenByName.get(domainNode)?.get(folderNameKey(sanitizeFolderSegment(localName)));
         const wantsFolder = (existingLocal && !existingLocal.isNew) ||
-          (hasMultipleLocals && localMsgs.length >= minNewSender);
+          (splitBySender && localMsgs.length >= minNewSender);
         const localNode = wantsFolder ? childNode(domainNode, localName, "Pass 1 (Sender)") : null;
         if (!localNode) { ungrouped.push(...localMsgs); continue; }
         pass1Nodes.add(localNode);
