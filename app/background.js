@@ -1,19 +1,50 @@
 // ============================================================================
-// Auto Hierarchical Sorter, Account-Wide Inbox Unsort & Remediation (v2.6.0)
+// Auto Hierarchical Sorter, Account Unsort & Configurable Options (v2.7.0)
 // ============================================================================
 
-const CONFIG = {
-  MIN_DOMAIN_COUNT: 2,      // Minimum emails from a brand/entity before creating a new folder
-  MIN_LOCAL_PART_COUNT: 2,  // Minimum emails for a local-part subfolder (e.g. "Me", "Admin")
-  MIN_SUBJECT_COUNT: 3      // Minimum emails sharing a subject phrase to create a subfolder
+const DEFAULT_SETTINGS = {
+  minDomainCount: 2,
+  minLocalPartCount: 2,
+  minSubjectCount: 3,
+  maxFolderDepth: 3,
+  enableLocalPartSplit: true,
+  enableSubjectSplit: true,
+  autoSortIncoming: false,
+  dryRunMode: false,
+  showDestructiveMenus: true,
+  customAliases: [
+    "om asnani = Outskill",
+    "zohocalendar = Zoho",
+    "zohoaccounts = Zoho"
+  ].join("\n"),
+  relayDomains: [
+    "zoom.us", "zohocalendar.com", "eventbrite.com", "eventbrite.co.uk",
+    "calendly.com", "meetup.com", "webcollect.org.uk", "patreon.com",
+    "substack.com", "beehiiv.com", "convertkit.com", "mailchi.mp",
+    "luma-mail.com", "lu.ma"
+  ].join(", "),
+  protectedFolders: [
+    "Drafts", "Sent", "Spam", "Junk", "Deleted", "Trash", "Archives", "Templates", "Outbox"
+  ].join(", "),
+  ignoredLocalParts: [
+    "noreply", "no-reply", "donotreply", "do-not-reply",
+    "bounce", "bounces", "mailer-daemon", "postmaster", "notification", "notifications"
+  ].join(", "),
+  stopWords: [
+    "the", "and", "for", "with", "your", "you", "from", "that", "this", "are",
+    "have", "has", "was", "were", "will", "can", "new", "update", "alert",
+    "notification", "email", "message", "fwd", "re", "into", "out", "about",
+    "now", "here", "today", "week", "month", "year", "order", "account", "hour",
+    "reminder", "confirmed", "seat", "one", "day", "away", "kicking", "off", "excited",
+    "or", "our", "info", "admin", "support", "news", "newsletter", "team", "user"
+  ].join(", ")
 };
 
-// Special Thunderbird folder types and fallback names that must NEVER be touched
-const PROTECTED_FOLDER_TYPES = new Set([
+const BUILTIN_PROTECTED_TYPES = new Set([
   "drafts", "sent", "junk", "trash", "templates", "outbox", "archives"
 ]);
 
-const PROTECTED_FOLDER_NAMES = new Set([
+const BUILTIN_PROTECTED_NAMES = new Set([
   "drafts", "sent", "sent items", "sent mail", "spam", "junk", "junk e-mail",
   "deleted", "deleted items", "trash", "bin", "outbox", "templates", "archives"
 ]);
@@ -23,87 +54,152 @@ const MULTI_PART_TLDS = new Set([
   "com.au", "net.au", "org.au", "co.nz", "co.za"
 ]);
 
-const PLATFORM_RELAY_DOMAINS = new Set([
-  "zoom.us", "zohocalendar.com", "eventbrite.com", "eventbrite.co.uk",
-  "calendly.com", "meetup.com", "webcollect.org.uk", "patreon.com",
-  "substack.com", "beehiiv.com", "convertkit.com", "mailchi.mp",
-  "luma-mail.com", "lu.ma"
-]);
-
-const INVALID_BRAND_NAMES = new Set([
-  "or", "our", "the", "and", "for", "with", "from", "mail", "email", "info",
-  "admin", "support", "noreply", "no-reply", "news", "newsletter", "team", "user"
-]);
-
 const STRIP_DOMAIN_TOKENS = /(direct|online|group|mail|email|hq|app|uk|global|accounts|calendar)$/i;
 
-const IGNORED_LOCAL_PARTS = new Set([
-  "noreply", "no-reply", "donotreply", "do-not-reply",
-  "bounce", "bounces", "mailer-daemon", "postmaster", "notification", "notifications"
-]);
-
-const STOP_WORDS = new Set([
-  "the", "and", "for", "with", "your", "you", "from", "that", "this", "are",
-  "have", "has", "was", "were", "will", "can", "new", "update", "alert",
-  "notification", "email", "message", "fwd", "re", "into", "out", "about",
-  "now", "here", "today", "week", "month", "year", "order", "account", "hour",
-  "reminder", "confirmed", "seat", "one", "day", "away", "kicking", "off", "excited"
-]);
-
+let RUNTIME = buildRuntimeConfig(DEFAULT_SETTINGS);
 let markedSourceFolder = null;
 
-function isProtectedSpecialFolder(folder) {
-  if (!folder) return true;
-  if (folder.type && PROTECTED_FOLDER_TYPES.has(folder.type.toLowerCase())) {
-    return true;
+function parseTokenList(raw) {
+  return new Set(
+    (raw || "")
+      .split(/[,\n]+/)
+      .map((s) => s.trim().toLowerCase())
+      .filter(Boolean)
+  );
+}
+
+function parseAliasRules(raw) {
+  const rules = [];
+  for (const line of (raw || "").split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith("#")) continue;
+    const eqIdx = trimmed.indexOf("=");
+    if (eqIdx === -1) continue;
+    const pattern = trimmed.slice(0, eqIdx).trim().toLowerCase();
+    const target = trimmed.slice(eqIdx + 1).trim();
+    if (pattern && target) {
+      rules.push({ pattern, target });
+    }
   }
-  if (folder.name && PROTECTED_FOLDER_NAMES.has(folder.name.toLowerCase().trim())) {
-    return true;
-  }
-  return false;
+  return rules;
+}
+
+function buildRuntimeConfig(rawSettings) {
+  const s = { ...DEFAULT_SETTINGS, ...rawSettings };
+  const customProtected = parseTokenList(s.protectedFolders);
+  const allProtectedNames = new Set([...BUILTIN_PROTECTED_NAMES, ...customProtected]);
+
+  return {
+    minDomainCount: Math.max(1, Number(s.minDomainCount) || 2),
+    minLocalPartCount: Math.max(1, Number(s.minLocalPartCount) || 2),
+    minSubjectCount: Math.max(2, Number(s.minSubjectCount) || 3),
+    maxFolderDepth: Math.max(1, Number(s.maxFolderDepth) || 3),
+    enableLocalPartSplit: Boolean(s.enableLocalPartSplit),
+    enableSubjectSplit: Boolean(s.enableSubjectSplit),
+    autoSortIncoming: Boolean(s.autoSortIncoming),
+    dryRunMode: Boolean(s.dryRunMode),
+    showDestructiveMenus: Boolean(s.showDestructiveMenus),
+    aliasRules: parseAliasRules(s.customAliases),
+    relayDomains: parseTokenList(s.relayDomains),
+    protectedFolderNames: allProtectedNames,
+    ignoredLocalParts: parseTokenList(s.ignoredLocalParts),
+    stopWords: parseTokenList(s.stopWords)
+  };
+}
+
+async function reloadSettingsAndMenus() {
+  const stored = await browser.storage.local.get(DEFAULT_SETTINGS);
+  RUNTIME = buildRuntimeConfig(stored);
+  await rebuildContextMenus();
 }
 
 // ============================================================================
-// Context Menus (Works on Both Top-Level Account Header & Any Folder)
+// Context Menus (Dynamically Reflects showDestructiveMenus Option)
 // ============================================================================
 
-browser.menus.create({
-  id: "auto-sort-tree",
-  title: "Auto-Sort Folder Tree (Domain → Sender → Subject)",
-  contexts: ["folder_pane"]
+async function rebuildContextMenus() {
+  await browser.menus.removeAll();
+
+  browser.menus.create({
+    id: "auto-sort-tree",
+    title: RUNTIME.dryRunMode
+      ? "Auto-Sort Folder Tree [DRY RUN PREVIEW]"
+      : "Auto-Sort Folder Tree (Domain → Sender → Subject)",
+    contexts: ["folder_pane"]
+  });
+
+  if (RUNTIME.showDestructiveMenus) {
+    browser.menus.create({
+      id: "unsort-to-inbox",
+      title: RUNTIME.dryRunMode
+        ? "Unsort All Subfolders → Inbox [DRY RUN PREVIEW]"
+        : "Unsort All Subfolders → Move Mail to Inbox & Delete Empty Folders",
+      contexts: ["folder_pane"]
+    });
+
+    browser.menus.create({
+      id: "sep-1",
+      type: "separator",
+      contexts: ["folder_pane"]
+    });
+
+    browser.menus.create({
+      id: "merge-mark-source",
+      title: "Remediation: Mark Folder to Merge Into Another...",
+      contexts: ["folder_pane"]
+    });
+
+    browser.menus.create({
+      id: "merge-into-target",
+      title: markedSourceFolder
+        ? `Remediation: Merge "${markedSourceFolder.name}" Here & Delete Empty`
+        : "Remediation: Merge Marked Folder Here & Delete Empty",
+      contexts: ["folder_pane"],
+      enabled: Boolean(markedSourceFolder)
+    });
+  }
+
+  browser.menus.create({
+    id: "sep-options",
+    type: "separator",
+    contexts: ["folder_pane"]
+  });
+
+  browser.menus.create({
+    id: "open-options",
+    title: "Auto Sorter Settings...",
+    contexts: ["folder_pane"]
+  });
+}
+
+browser.storage.onChanged.addListener((changes, areaName) => {
+  if (areaName === "local") {
+    reloadSettingsAndMenus();
+  }
 });
 
-browser.menus.create({
-  id: "unsort-to-inbox",
-  title: "Unsort All Subfolders → Move Mail to Inbox & Delete Empty Folders",
-  contexts: ["folder_pane"]
-});
+reloadSettingsAndMenus();
 
-browser.menus.create({
-  id: "sep-1",
-  type: "separator",
-  contexts: ["folder_pane"]
-});
-
-browser.menus.create({
-  id: "merge-mark-source",
-  title: "Remediation: Mark Folder to Merge Into Another...",
-  contexts: ["folder_pane"]
-});
-
-browser.menus.create({
-  id: "merge-into-target",
-  title: "Remediation: Merge Marked Folder Here & Delete Empty",
-  contexts: ["folder_pane"],
-  enabled: false
+// Optional: Live incoming mail auto-sort when enabled in Options
+browser.messages.onNewMailReceived.addListener(async (folder) => {
+  if (!RUNTIME.autoSortIncoming) return;
+  if (folder.type !== "inbox") return;
+  console.log(`[AutoSorter] New mail received in "${folder.path}" — running incremental sort...`);
+  try {
+    await runHierarchicalSort(folder);
+  } catch (err) {
+    console.error("[AutoSorter] Incoming auto-sort failed:", err);
+  }
 });
 
 browser.menus.onClicked.addListener(async (info) => {
-  // Thunderbird provides info.selectedAccount when right-clicking the account header row,
-  // and info.selectedFolder when right-clicking a folder row.
+  if (info.menuItemId === "open-options") {
+    await browser.runtime.openOptionsPage();
+    return;
+  }
+
   const selectedAccount = info.selectedAccount;
   const selectedFolder = info.selectedFolder;
-
   if (!selectedAccount && !selectedFolder) return;
 
   if (info.menuItemId === "auto-sort-tree") {
@@ -117,7 +213,7 @@ browser.menus.onClicked.addListener(async (info) => {
         return;
       }
 
-      console.log(`[AutoSorter] Starting hierarchical sort on "${targetRoot.name}" (${targetRoot.path})...`);
+      console.log(`[AutoSorter] Starting hierarchical sort on "${targetRoot.name}" (${targetRoot.path})${RUNTIME.dryRunMode ? " [DRY RUN]" : ""}...`);
       await runHierarchicalSort(targetRoot);
       console.log(`[AutoSorter] Completed sort on "${targetRoot.name}".`);
     } catch (err) {
@@ -126,10 +222,10 @@ browser.menus.onClicked.addListener(async (info) => {
   } else if (info.menuItemId === "unsort-to-inbox") {
     try {
       if (selectedAccount) {
-        console.log(`[AutoSorter] Starting account-wide unsort for "${selectedAccount.name}"...`);
+        console.log(`[AutoSorter] Starting account-wide unsort for "${selectedAccount.name}"${RUNTIME.dryRunMode ? " [DRY RUN]" : ""}...`);
         await unsortAccountToInbox(selectedAccount.id);
       } else if (selectedFolder) {
-        console.log(`[AutoSorter] Starting folder unsort on "${selectedFolder.name}" (${selectedFolder.path})...`);
+        console.log(`[AutoSorter] Starting folder unsort on "${selectedFolder.name}" (${selectedFolder.path})${RUNTIME.dryRunMode ? " [DRY RUN]" : ""}...`);
         await unsortSubtreeToInbox(selectedFolder);
       }
       console.log("[AutoSorter] Unsort complete.");
@@ -138,7 +234,7 @@ browser.menus.onClicked.addListener(async (info) => {
     }
   } else if (info.menuItemId === "merge-mark-source" && selectedFolder) {
     if (isProtectedSpecialFolder(selectedFolder) || selectedFolder.type === "inbox") {
-      console.warn("[AutoSorter] Cannot mark Inbox or a special folder for merge.");
+      console.warn("[AutoSorter] Cannot mark Inbox or a protected folder for merge.");
       return;
     }
     markedSourceFolder = selectedFolder;
@@ -166,7 +262,29 @@ browser.menus.onClicked.addListener(async (info) => {
 });
 
 // ============================================================================
-// Account & Subtree Unsort Utilities (Strictly Skips Drafts, Sent, Spam, Deleted)
+// Protection & Depth Helpers
+// ============================================================================
+
+function isProtectedSpecialFolder(folder) {
+  if (!folder) return true;
+  if (folder.type && BUILTIN_PROTECTED_TYPES.has(folder.type.toLowerCase())) {
+    return true;
+  }
+  if (folder.name && RUNTIME.protectedFolderNames.has(folder.name.toLowerCase().trim())) {
+    return true;
+  }
+  return false;
+}
+
+function getRelativeDepth(rootFolder, folder) {
+  if (!rootFolder || !folder || folder.path === rootFolder.path) return 0;
+  if (!folder.path.startsWith(rootFolder.path + "/")) return 0;
+  const rel = folder.path.slice(rootFolder.path.length + 1);
+  return rel.split("/").filter(Boolean).length;
+}
+
+// ============================================================================
+// Account & Subtree Unsort Utilities
 // ============================================================================
 
 async function findAccountInbox(accountId) {
@@ -187,7 +305,6 @@ async function findAccountInbox(accountId) {
   return searchFolders(account.folders);
 }
 
-// Collects all non-protected folders across an entire account (both under Inbox and top-level custom folders)
 async function collectSafeAccountFolders(accountId) {
   const account = await browser.accounts.get(accountId, true);
   if (!account || !account.folders) return [];
@@ -210,7 +327,6 @@ async function collectSafeAccountFolders(accountId) {
   return safeFolders;
 }
 
-// Collects non-protected folders inside a specific subtree
 async function collectSafeSubtree(rootFolder) {
   if (isProtectedSpecialFolder(rootFolder)) return [];
 
@@ -233,59 +349,57 @@ async function collectSafeSubtree(rootFolder) {
   return folders;
 }
 
-// Unsort an entire account (triggered by right-clicking e.g. "steve@themodulefactory.com (POP3)")
 async function unsortAccountToInbox(accountId) {
   const inboxFolder = await findAccountInbox(accountId);
   if (!inboxFolder) {
     console.error(`[AutoSorter] Could not locate Inbox for accountId "${accountId}".`);
     return;
   }
-
   const allSafeFolders = await collectSafeAccountFolders(accountId);
   await executeUnsortToInbox(allSafeFolders, inboxFolder);
 }
 
-// Unsort a specific folder or Inbox tree (triggered by right-clicking Inbox or any custom folder)
 async function unsortSubtreeToInbox(targetFolder) {
   if (isProtectedSpecialFolder(targetFolder)) {
     console.warn(`[AutoSorter] "${targetFolder.name}" is a protected folder and will not be touched.`);
     return;
   }
-
   const inboxFolder = await findAccountInbox(targetFolder.accountId);
   if (!inboxFolder) {
     console.error(`[AutoSorter] Could not locate Inbox for accountId "${targetFolder.accountId}".`);
     return;
   }
-
   const allSafeFolders = await collectSafeSubtree(targetFolder);
   await executeUnsortToInbox(allSafeFolders, inboxFolder);
 }
 
 async function executeUnsortToInbox(candidateFolders, inboxFolder) {
-  // Exclude Inbox itself from moving/deleting, and sort deepest paths first
   const deepestFirst = candidateFolders
     .filter((f) => f.path !== inboxFolder.path && f.type !== "inbox" && !isProtectedSpecialFolder(f))
     .sort((a, b) => b.path.length - a.path.length);
 
   let totalMoved = 0;
 
-  // 1. Move all messages from every non-protected folder back into Inbox
   for (const folder of deepestFirst) {
     const msgs = await getAllMessagesInFolder(folder);
     if (msgs.length > 0) {
       const ids = msgs.map((m) => m.id);
-      console.log(`[AutoSorter] Unsort: Moving ${ids.length} messages from ${folder.path} -> ${inboxFolder.path}`);
-      await browser.messages.move(ids, inboxFolder);
+      console.log(`[AutoSorter] ${RUNTIME.dryRunMode ? "[DRY RUN] Would move" : "Unsort: Moving"} ${ids.length} messages from ${folder.path} -> ${inboxFolder.path}`);
+      if (!RUNTIME.dryRunMode) {
+        await browser.messages.move(ids, inboxFolder);
+      }
       totalMoved += ids.length;
     }
   }
 
-  console.log(`[AutoSorter] Unsort moved ${totalMoved} total messages into "${inboxFolder.path}".`);
+  console.log(`[AutoSorter] Unsort ${RUNTIME.dryRunMode ? "would move" : "moved"} ${totalMoved} total messages into "${inboxFolder.path}".`);
 
-  // 2. Delete empty subfolders deepest-first (never deletes Inbox or protected folders)
   for (const folder of deepestFirst) {
     if (folder.path === inboxFolder.path || folder.type === "inbox" || isProtectedSpecialFolder(folder)) {
+      continue;
+    }
+    if (RUNTIME.dryRunMode) {
+      console.log(`[AutoSorter] [DRY RUN] Would delete empty folder ${folder.path}`);
       continue;
     }
     try {
@@ -294,8 +408,6 @@ async function executeUnsortToInbox(candidateFolders, inboxFolder) {
       if (remainingMsgs.length === 0 && remainingSubs.length === 0) {
         console.log(`[AutoSorter] Unsort: Deleting empty folder ${folder.path}`);
         await browser.folders.delete(folder);
-      } else {
-        console.warn(`[AutoSorter] Skipping deletion of ${folder.path} (messages: ${remainingMsgs.length}, subfolders: ${remainingSubs.length}).`);
       }
     } catch (err) {
       console.warn(`[AutoSorter] Could not delete folder ${folder.path}:`, err);
@@ -313,10 +425,10 @@ async function mergeFolderIntoTarget(sourceFolder, destParentFolder) {
     return;
   }
 
-  console.log(`[AutoSorter] Merging "${sourceFolder.path}" -> "${destParentFolder.path}"...`);
+  console.log(`[AutoSorter] ${RUNTIME.dryRunMode ? "[DRY RUN] Would merge" : "Merging"} "${sourceFolder.path}" -> "${destParentFolder.path}"...`);
 
   const directMsgs = await getAllMessagesInFolder(sourceFolder);
-  if (directMsgs.length > 0) {
+  if (directMsgs.length > 0 && !RUNTIME.dryRunMode) {
     await browser.messages.move(directMsgs.map((m) => m.id), destParentFolder);
   }
 
@@ -324,6 +436,10 @@ async function mergeFolderIntoTarget(sourceFolder, destParentFolder) {
     const children = await browser.folders.getSubFolders(srcParent, false);
     for (const child of children) {
       if (isProtectedSpecialFolder(child)) continue;
+      if (RUNTIME.dryRunMode) {
+        console.log(`[AutoSorter] [DRY RUN] Would merge subfolder "${child.path}" -> "${dstParent.path}/${child.name}"`);
+        continue;
+      }
       const dstChild = await getOrCreateChildFolder(dstParent, child.name);
       const childMsgs = await getAllMessagesInFolder(child);
       if (childMsgs.length > 0) {
@@ -341,16 +457,18 @@ async function mergeFolderIntoTarget(sourceFolder, destParentFolder) {
 
   await mergeChildren(sourceFolder, destParentFolder);
 
-  const finalMsgs = await getAllMessagesInFolder(sourceFolder);
-  const finalSubs = await browser.folders.getSubFolders(sourceFolder, false);
-  if (finalMsgs.length === 0 && finalSubs.length === 0) {
-    await browser.folders.delete(sourceFolder);
-    console.log(`[AutoSorter] Successfully merged and removed "${sourceFolder.name}".`);
+  if (!RUNTIME.dryRunMode) {
+    const finalMsgs = await getAllMessagesInFolder(sourceFolder);
+    const finalSubs = await browser.folders.getSubFolders(sourceFolder, false);
+    if (finalMsgs.length === 0 && finalSubs.length === 0) {
+      await browser.folders.delete(sourceFolder);
+      console.log(`[AutoSorter] Successfully merged and removed "${sourceFolder.name}".`);
+    }
   }
 }
 
 // ============================================================================
-// Domain, Display Name & Sender Canonicalization Helpers
+// Domain, Display Name & Alias Canonicalization Helpers
 // ============================================================================
 
 function getDomainSkeleton(rawName) {
@@ -403,7 +521,7 @@ function formatTitleTokens(raw) {
 function formatCleanFolderTitle(raw) {
   return raw
     .trim()
-    .replace(/[<>:"/\|?*]+/g, "")
+    .replace(/[<>:"/\\|?*]+/g, "")
     .replace(/\s+/g, " ");
 }
 
@@ -418,11 +536,28 @@ function extractDisplayName(headerStr) {
 
 function isPlatformRelay(fullDomain) {
   if (!fullDomain) return false;
-  if (PLATFORM_RELAY_DOMAINS.has(fullDomain)) return true;
-  for (const relay of PLATFORM_RELAY_DOMAINS) {
+  if (RUNTIME.relayDomains.has(fullDomain)) return true;
+  for (const relay of RUNTIME.relayDomains) {
     if (fullDomain.endsWith("." + relay)) return true;
   }
   return false;
+}
+
+function matchCustomAlias(msg, parsed) {
+  if (!RUNTIME.aliasRules.length) return null;
+  const haystack = [
+    parsed.brand,
+    parsed.fullDomain,
+    parsed.displayName || "",
+    msg.subject || ""
+  ].join(" ").toLowerCase();
+
+  for (const rule of RUNTIME.aliasRules) {
+    if (haystack.includes(rule.pattern)) {
+      return rule.target;
+    }
+  }
+  return null;
 }
 
 function parseAuthorAddress(author) {
@@ -444,7 +579,7 @@ function parseAuthorAddress(author) {
     ? parts[parts.length - 3]
     : parts[parts.length - 2];
 
-  if (!rootName || rootName.length < 2 || INVALID_BRAND_NAMES.has(rootName.toLowerCase())) {
+  if (!rootName || rootName.length < 2 || RUNTIME.stopWords.has(rootName.toLowerCase())) {
     return null;
   }
 
@@ -455,7 +590,7 @@ function parseAuthorAddress(author) {
     .replace(/[._-]*\d+$/, "")
     .trim();
 
-  const localPart = cleanLocal && !IGNORED_LOCAL_PARTS.has(cleanLocal)
+  const localPart = cleanLocal && !RUNTIME.ignoredLocalParts.has(cleanLocal)
     ? formatTitleTokens(cleanLocal)
     : null;
 
@@ -482,7 +617,7 @@ function extractCandidateTopics(subject) {
 
   const words = cleaned
     .split(/\s+/)
-    .filter((w) => w.length >= 3 && !STOP_WORDS.has(w.toLowerCase()));
+    .filter((w) => w.length >= 3 && !RUNTIME.stopWords.has(w.toLowerCase()));
 
   const candidates = new Set();
 
@@ -583,6 +718,16 @@ function buildIdentityGraph(allMessages, existingFolderBySkel) {
 }
 
 function resolveMessageIdentity(msg, parsed, existingFolderBySkel, identityGraph) {
+  // 0. Check explicit user-configured Custom Brand Aliases first
+  const aliasTarget = matchCustomAlias(msg, parsed);
+  if (aliasTarget) {
+    const fromDisp = parsed.displayName;
+    const subSender = fromDisp && fromDisp.toLowerCase() !== aliasTarget.toLowerCase()
+      ? formatTitleTokens(fromDisp)
+      : parsed.localPart;
+    return { brand: aliasTarget, localPart: subSender };
+  }
+
   const { displayToBrand, subjectPhraseToBrand } = identityGraph;
 
   if (!isPlatformRelay(parsed.fullDomain)) {
@@ -626,7 +771,7 @@ function resolveMessageIdentity(msg, parsed, existingFolderBySkel, identityGraph
     }
   }
 
-  if (fromDisp && !INVALID_BRAND_NAMES.has(fromKey)) {
+  if (fromDisp && !RUNTIME.stopWords.has(fromKey)) {
     return { brand: fromDisp, localPart: null };
   }
 
@@ -654,11 +799,20 @@ async function getOrCreateChildFolder(parentFolder, targetName) {
     (f) => f.name.toLowerCase() === targetName.toLowerCase()
   );
   if (existing) return existing;
+  if (RUNTIME.dryRunMode) {
+    console.log(`[AutoSorter] [DRY RUN] Would create folder "${parentFolder.path}/${targetName}"`);
+    return {
+      name: targetName,
+      path: `${parentFolder.path}/${targetName}`,
+      accountId: parentFolder.accountId,
+      isDryRunPlaceholder: true
+    };
+  }
   return await browser.folders.create(parentFolder, targetName);
 }
 
 // ============================================================================
-// Main Hierarchical Sort Pipeline (Respects Protected Folders)
+// Main Hierarchical Sort Pipeline
 // ============================================================================
 
 async function runHierarchicalSort(targetRootFolder) {
@@ -687,7 +841,7 @@ async function runHierarchicalSort(targetRootFolder) {
   );
 
   // ==========================================================================
-  // PASS 1A: Canonical Domain & Subject-Bridged Relay Entity Grouping
+  // PASS 1A: Canonical Domain, Custom Alias & Relay Entity Grouping
   // ==========================================================================
   const newBrandSkels = new Map();
   const domainBuckets = new Map();
@@ -758,14 +912,26 @@ async function runHierarchicalSort(targetRootFolder) {
   }
 
   for (const bucket of domainBuckets.values()) {
-    if (!bucket.existingFolder && bucket.items.length < CONFIG.MIN_DOMAIN_COUNT) {
+    if (!bucket.existingFolder && bucket.items.length < RUNTIME.minDomainCount) {
+      continue;
+    }
+
+    if (!bucket.existingFolder && RUNTIME.maxFolderDepth < 1) {
       continue;
     }
 
     const domainFolder = bucket.existingFolder
       || await getOrCreateChildFolder(targetRootFolder, bucket.brandName);
 
+    const domainDepth = getRelativeDepth(targetRootFolder, domainFolder);
     foldersForSubjectPass.set(domainFolder.path, domainFolder);
+
+    if (!RUNTIME.enableLocalPartSplit || domainDepth >= RUNTIME.maxFolderDepth) {
+      for (const { msg } of bucket.items) {
+        queueMove(domainFolder, msg);
+      }
+      continue;
+    }
 
     const localGroups = new Map();
     const ungroupedMsgs = [];
@@ -779,7 +945,9 @@ async function runHierarchicalSort(targetRootFolder) {
       localGroups.get(localPart).push(msg);
     }
 
-    const existingChildren = await browser.folders.getSubFolders(domainFolder, false);
+    const existingChildren = domainFolder.isDryRunPlaceholder
+      ? []
+      : await browser.folders.getSubFolders(domainFolder, false);
     const hasMultipleLocals = localGroups.size > 1;
 
     for (const [localName, localMsgs] of localGroups.entries()) {
@@ -787,7 +955,7 @@ async function runHierarchicalSort(targetRootFolder) {
         (f) => f.name.toLowerCase() === localName.toLowerCase()
       );
 
-      if (existingLocalFolder || (hasMultipleLocals && localMsgs.length >= CONFIG.MIN_LOCAL_PART_COUNT)) {
+      if (existingLocalFolder || (hasMultipleLocals && localMsgs.length >= RUNTIME.minLocalPartCount)) {
         const localFolder = existingLocalFolder
           || await getOrCreateChildFolder(domainFolder, localName);
 
@@ -807,17 +975,25 @@ async function runHierarchicalSort(targetRootFolder) {
 
   for (const { folder, ids } of movePlan.values()) {
     if (ids.length > 0) {
-      console.log(`[AutoSorter] Pass 1: Moving ${ids.length} messages -> ${folder.path}`);
-      await browser.messages.move(ids, folder);
+      console.log(`[AutoSorter] ${RUNTIME.dryRunMode ? "[DRY RUN] Pass 1: Would move" : "Pass 1: Moving"} ${ids.length} messages -> ${folder.path}`);
+      if (!RUNTIME.dryRunMode && !folder.isDryRunPlaceholder) {
+        await browser.messages.move(ids, folder);
+      }
     }
   }
 
   // ==========================================================================
   // PASS 2: Subject Phrase Sub-Clustering inside Active Leaf Folders
   // ==========================================================================
+  if (!RUNTIME.enableSubjectSplit) return;
+
   for (const folder of foldersForSubjectPass.values()) {
+    if (folder.isDryRunPlaceholder) continue;
+    const currentDepth = getRelativeDepth(targetRootFolder, folder);
+    if (currentDepth >= RUNTIME.maxFolderDepth) continue;
+
     const folderMessages = await getAllMessagesInFolder(folder);
-    if (folderMessages.length < CONFIG.MIN_SUBJECT_COUNT) continue;
+    if (folderMessages.length < RUNTIME.minSubjectCount) continue;
 
     const topicMap = new Map();
 
@@ -831,18 +1007,20 @@ async function runHierarchicalSort(targetRootFolder) {
     }
 
     const sortedTopics = Array.from(topicMap.entries())
-      .filter(([, ids]) => ids.length >= CONFIG.MIN_SUBJECT_COUNT)
+      .filter(([, ids]) => ids.length >= RUNTIME.minSubjectCount)
       .sort((a, b) => b[1].length - a[1].length || b[0].length - a[0].length);
 
     const movedInPass2 = new Set();
 
     for (const [topic, msgIds] of sortedTopics) {
       const remainingIds = msgIds.filter((id) => !movedInPass2.has(id));
-      if (remainingIds.length < CONFIG.MIN_SUBJECT_COUNT) continue;
+      if (remainingIds.length < RUNTIME.minSubjectCount) continue;
 
       const topicSubfolder = await getOrCreateChildFolder(folder, topic);
-      console.log(`[AutoSorter] Pass 2: Moving ${remainingIds.length} messages -> ${topicSubfolder.path}`);
-      await browser.messages.move(remainingIds, topicSubfolder);
+      console.log(`[AutoSorter] ${RUNTIME.dryRunMode ? "[DRY RUN] Pass 2: Would move" : "Pass 2: Moving"} ${remainingIds.length} messages -> ${topicSubfolder.path}`);
+      if (!RUNTIME.dryRunMode && !topicSubfolder.isDryRunPlaceholder) {
+        await browser.messages.move(remainingIds, topicSubfolder);
+      }
       remainingIds.forEach((id) => movedInPass2.add(id));
     }
   }

@@ -1,0 +1,136 @@
+const DEFAULT_SETTINGS = {
+  minDomainCount: 2,
+  minLocalPartCount: 2,
+  minSubjectCount: 3,
+  maxFolderDepth: 3,
+  enableLocalPartSplit: true,
+  enableSubjectSplit: true,
+  autoSortIncoming: false,
+  dryRunMode: false,
+  showDestructiveMenus: true,
+  customAliases: [
+    "om asnani = Outskill",
+    "zohocalendar = Zoho",
+    "zohoaccounts = Zoho"
+  ].join("\n"),
+  relayDomains: [
+    "zoom.us", "zohocalendar.com", "eventbrite.com", "eventbrite.co.uk",
+    "calendly.com", "meetup.com", "webcollect.org.uk", "patreon.com",
+    "substack.com", "beehiiv.com", "convertkit.com", "mailchi.mp",
+    "luma-mail.com", "lu.ma"
+  ].join(", "),
+  protectedFolders: [
+    "Drafts", "Sent", "Spam", "Junk", "Deleted", "Trash", "Archives", "Templates", "Outbox"
+  ].join(", "),
+  ignoredLocalParts: [
+    "noreply", "no-reply", "donotreply", "do-not-reply",
+    "bounce", "bounces", "mailer-daemon", "postmaster", "notification", "notifications"
+  ].join(", "),
+  stopWords: [
+    "the", "and", "for", "with", "your", "you", "from", "that", "this", "are",
+    "have", "has", "was", "were", "will", "can", "new", "update", "alert",
+    "notification", "email", "message", "fwd", "re", "into", "out", "about",
+    "now", "here", "today", "week", "month", "year", "order", "account", "hour",
+    "reminder", "confirmed", "seat", "one", "day", "away", "kicking", "off", "excited",
+    "or", "our", "info", "admin", "support", "news", "newsletter", "team", "user"
+  ].join(", ")
+};
+
+function showStatus(msg, isError = false) {
+  const el = document.getElementById("status");
+  el.style.color = isError ? "#cf222e" : "#1a7f37";
+  el.textContent = msg;
+  setTimeout(() => {
+    if (el.textContent === msg) el.textContent = "";
+  }, 3500);
+}
+
+function populateForm(settings) {
+  document.getElementById("minDomainCount").value = settings.minDomainCount;
+  document.getElementById("minLocalPartCount").value = settings.minLocalPartCount;
+  document.getElementById("minSubjectCount").value = settings.minSubjectCount;
+  document.getElementById("maxFolderDepth").value = settings.maxFolderDepth;
+
+  document.getElementById("enableLocalPartSplit").checked = Boolean(settings.enableLocalPartSplit);
+  document.getElementById("enableSubjectSplit").checked = Boolean(settings.enableSubjectSplit);
+  document.getElementById("autoSortIncoming").checked = Boolean(settings.autoSortIncoming);
+  document.getElementById("dryRunMode").checked = Boolean(settings.dryRunMode);
+  document.getElementById("showDestructiveMenus").checked = Boolean(settings.showDestructiveMenus);
+
+  document.getElementById("customAliases").value = settings.customAliases || "";
+  document.getElementById("relayDomains").value = settings.relayDomains || "";
+  document.getElementById("protectedFolders").value = settings.protectedFolders || "";
+  document.getElementById("ignoredLocalParts").value = settings.ignoredLocalParts || "";
+  document.getElementById("stopWords").value = settings.stopWords || "";
+}
+
+function readForm() {
+  return {
+    minDomainCount: Math.max(1, parseInt(document.getElementById("minDomainCount").value, 10) || 2),
+    minLocalPartCount: Math.max(1, parseInt(document.getElementById("minLocalPartCount").value, 10) || 2),
+    minSubjectCount: Math.max(2, parseInt(document.getElementById("minSubjectCount").value, 10) || 3),
+    maxFolderDepth: Math.max(1, parseInt(document.getElementById("maxFolderDepth").value, 10) || 3),
+    enableLocalPartSplit: document.getElementById("enableLocalPartSplit").checked,
+    enableSubjectSplit: document.getElementById("enableSubjectSplit").checked,
+    autoSortIncoming: document.getElementById("autoSortIncoming").checked,
+    dryRunMode: document.getElementById("dryRunMode").checked,
+    showDestructiveMenus: document.getElementById("showDestructiveMenus").checked,
+    customAliases: document.getElementById("customAliases").value.trim(),
+    relayDomains: document.getElementById("relayDomains").value.trim(),
+    protectedFolders: document.getElementById("protectedFolders").value.trim(),
+    ignoredLocalParts: document.getElementById("ignoredLocalParts").value.trim(),
+    stopWords: document.getElementById("stopWords").value.trim()
+  };
+}
+
+async function loadOptions() {
+  const stored = await browser.storage.local.get(DEFAULT_SETTINGS);
+  populateForm({ ...DEFAULT_SETTINGS, ...stored });
+}
+
+document.getElementById("saveBtn").addEventListener("click", async () => {
+  const data = readForm();
+  await browser.storage.local.set(data);
+  showStatus("Settings saved.");
+});
+
+document.getElementById("resetBtn").addEventListener("click", async () => {
+  await browser.storage.local.set(DEFAULT_SETTINGS);
+  populateForm(DEFAULT_SETTINGS);
+  showStatus("Restored default settings.");
+});
+
+document.getElementById("exportBtn").addEventListener("click", () => {
+  const data = readForm();
+  const blob = new Blob([JSON.stringify(data, null, 2)], { type: "application/json" });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = "auto-hierarchical-sorter-settings.json";
+  a.click();
+  URL.revokeObjectURL(url);
+  showStatus("Exported settings JSON.");
+});
+
+document.getElementById("importBtn").addEventListener("click", () => {
+  document.getElementById("importFile").click();
+});
+
+document.getElementById("importFile").addEventListener("change", async (evt) => {
+  const file = evt.target.files?.[0];
+  if (!file) return;
+  try {
+    const text = await file.text();
+    const parsed = JSON.parse(text);
+    const merged = { ...DEFAULT_SETTINGS, ...parsed };
+    await browser.storage.local.set(merged);
+    populateForm(merged);
+    showStatus("Imported settings JSON.");
+  } catch (err) {
+    showStatus("Invalid JSON settings file.", true);
+  } finally {
+    evt.target.value = "";
+  }
+});
+
+document.addEventListener("DOMContentLoaded", loadOptions);

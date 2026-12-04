@@ -1,0 +1,270 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <title>Auto Hierarchical Sorter — Options</title>
+  <style>
+    :root {
+      --bg: #f8f9fa;
+      --card: #ffffff;
+      --border: #d8dee4;
+      --text: #1f2328;
+      --muted: #59636e;
+      --accent: #0969da;
+      --accent-hover: #0550ae;
+      --danger: #cf222e;
+      --success: #1a7f37;
+    }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      margin: 0;
+      padding: 20px;
+      line-height: 1.45;
+      font-size: 14px;
+    }
+    .container {
+      max-width: 820px;
+      margin: 0 auto;
+    }
+    h1 {
+      font-size: 20px;
+      margin: 0 0 6px 0;
+    }
+    .subtitle {
+      color: var(--muted);
+      margin: 0 0 20px 0;
+    }
+    .card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 16px 20px;
+      margin-bottom: 16px;
+    }
+    .card h2 {
+      font-size: 15px;
+      margin: 0 0 12px 0;
+      padding-bottom: 8px;
+      border-bottom: 1px solid var(--border);
+    }
+    .grid-2 {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 14px 20px;
+    }
+    .field {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+    .field label {
+      font-weight: 600;
+    }
+    .field small {
+      color: var(--muted);
+      font-size: 12px;
+    }
+    input[type="number"], textarea {
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 7px 10px;
+      font-family: inherit;
+      font-size: 13px;
+      color: var(--text);
+      background: #fff;
+    }
+    textarea {
+      font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+      min-height: 82px;
+      resize: vertical;
+    }
+    .checkbox-row {
+      display: flex;
+      align-items: flex-start;
+      gap: 10px;
+      margin-bottom: 10px;
+    }
+    .checkbox-row input[type="checkbox"] {
+      margin-top: 3px;
+      width: 16px;
+      height: 16px;
+    }
+    .checkbox-row label {
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .checkbox-row small {
+      display: block;
+      color: var(--muted);
+      font-size: 12px;
+    }
+    .toolbar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      margin-top: 16px;
+      padding: 14px 20px;
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+    }
+    .btn-group {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+    }
+    button {
+      border: 1px solid var(--border);
+      background: #fff;
+      color: var(--text);
+      padding: 7px 14px;
+      border-radius: 6px;
+      font-weight: 600;
+      font-size: 13px;
+      cursor: pointer;
+    }
+    button:hover {
+      background: #f3f4f6;
+    }
+    button.primary {
+      background: var(--accent);
+      border-color: var(--accent);
+      color: #fff;
+    }
+    button.primary:hover {
+      background: var(--accent-hover);
+    }
+    button.danger {
+      color: var(--danger);
+    }
+    #status {
+      font-weight: 600;
+      color: var(--success);
+      min-height: 20px;
+    }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <h1>Auto Hierarchical Sorter — Settings</h1>
+    <p class="subtitle">Configure clustering thresholds, automation behaviour, brand aliases, and protected folders. Changes take effect immediately on save.</p>
+
+    <div class="card">
+      <h2>1. Clustering Thresholds</h2>
+      <div class="grid-2">
+        <div class="field">
+          <label for="minDomainCount">Minimum Emails for Brand / Domain Folder</label>
+          <input type="number" id="minDomainCount" min="1" max="100" />
+          <small>Minimum messages from a domain before creating a new folder (default: 2).</small>
+        </div>
+        <div class="field">
+          <label for="minLocalPartCount">Minimum Emails for Sender Subfolder (Pass 1B)</label>
+          <input type="number" id="minLocalPartCount" min="1" max="100" />
+          <small>Minimum messages for a local-part subfolder e.g. Me, Admin (default: 2).</small>
+        </div>
+        <div class="field">
+          <label for="minSubjectCount">Minimum Emails for Subject Topic Subfolder (Pass 2)</label>
+          <input type="number" id="minSubjectCount" min="2" max="100" />
+          <small>Minimum messages sharing a subject phrase to create a subfolder (default: 3).</small>
+        </div>
+        <div class="field">
+          <label for="maxFolderDepth">Maximum Folder Nesting Depth</label>
+          <input type="number" id="maxFolderDepth" min="1" max="10" />
+          <small>Caps depth below the target root folder (default: 3: Brand → Sender → Subject).</small>
+        </div>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>2. Behaviour &amp; Safety Toggles</h2>
+      <div class="checkbox-row">
+        <input type="checkbox" id="enableLocalPartSplit" />
+        <div>
+          <label for="enableLocalPartSplit">Enable Sender / Local-Part Subfolders (Pass 1B)</label>
+          <small>Splits domains with multiple mailboxes (e.g. me@ and admin@) into subfolders.</small>
+        </div>
+      </div>
+      <div class="checkbox-row">
+        <input type="checkbox" id="enableSubjectSplit" />
+        <div>
+          <label for="enableSubjectSplit">Enable Subject Topic Subfolders (Pass 2)</label>
+          <small>Clusters recurring subject phrases inside leaf folders into topic subfolders.</small>
+        </div>
+      </div>
+      <div class="checkbox-row">
+        <input type="checkbox" id="autoSortIncoming" />
+        <div>
+          <label for="autoSortIncoming">Auto-Sort Incoming Mail Automatically</label>
+          <small>Runs hierarchical sorting automatically whenever new mail arrives in an account Inbox.</small>
+        </div>
+      </div>
+      <div class="checkbox-row">
+        <input type="checkbox" id="dryRunMode" />
+        <div>
+          <label for="dryRunMode">Dry-Run / Preview Mode (No Changes Made)</label>
+          <small>Logs planned folder creations and message moves to the Add-on Debug Console without moving or deleting anything.</small>
+        </div>
+      </div>
+      <div class="checkbox-row">
+        <input type="checkbox" id="showDestructiveMenus" />
+        <div>
+          <label for="showDestructiveMenus">Show Destructive Right-Click Menu Actions (Unsort &amp; Merge-Delete)</label>
+          <small>Uncheck during everyday use to hide "Unsort All Subfolders" and "Merge &amp; Delete" from the context menu.</small>
+        </div>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>3. Custom Brand Aliases &amp; Overrides</h2>
+      <div class="field">
+        <label for="customAliases">Explicit Alias Mappings (one per line: <code>pattern = Target Folder</code>)</label>
+        <textarea id="customAliases" placeholder="om asnani = Outskill&#10;electricfix = Screwfix&#10;zohocalendar = Zoho"></textarea>
+        <small>Matches sender display name, domain root, or subject keyword (case-insensitive) and routes directly to the target folder.</small>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>4. Domains, Relays &amp; Protected Folders</h2>
+      <div class="grid-2">
+        <div class="field">
+          <label for="relayDomains">Platform Relay Domains (comma or newline separated)</label>
+          <textarea id="relayDomains"></textarea>
+          <small>Domains bypassed in favour of sender display name / subject-bridge resolution.</small>
+        </div>
+        <div class="field">
+          <label for="protectedFolders">Custom Protected Folder Names (comma or newline separated)</label>
+          <textarea id="protectedFolders"></textarea>
+          <small>Never moved or deleted during Sort or Unsort (Drafts, Sent, Spam &amp; Deleted are always protected).</small>
+        </div>
+        <div class="field">
+          <label for="ignoredLocalParts">Ignored Automated Local-Parts (comma separated)</label>
+          <textarea id="ignoredLocalParts"></textarea>
+          <small>Prefixes like noreply or bounce that skip Pass 1B sender splitting.</small>
+        </div>
+        <div class="field">
+          <label for="stopWords">Subject &amp; Brand Stop-Words (comma separated)</label>
+          <textarea id="stopWords"></textarea>
+          <small>Common words excluded from topic folders and top-level brand names.</small>
+        </div>
+      </div>
+    </div>
+
+    <div class="toolbar">
+      <div class="btn-group">
+        <button class="primary" id="saveBtn">Save Settings</button>
+        <button id="exportBtn">Export JSON</button>
+        <button id="importBtn">Import JSON</button>
+        <input type="file" id="importFile" accept=".json" style="display:none" />
+        <button class="danger" id="resetBtn">Reset Defaults</button>
+      </div>
+      <span id="status"></span>
+    </div>
+  </div>
+
+  <script src="options.js"></script>
+</body>
+</html>
