@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
   <meta charset="UTF-8" />
-  <title>Auto Hierarchical Sorter — Dry-Run Preview &amp; Activity Log</title>
+  <title>Auto Hierarchical Sorter — Dry-Run Preview, Filter Exporter &amp; Activity Log</title>
   <style>
     :root {
       --bg: #f8f9fa;
@@ -16,6 +16,7 @@
       --success-soft: #dafbe1;
       --warn-bg: #fff8c5;
       --warn-border: #d4a72c;
+      --code-bg: #f6f8fa;
     }
     body {
       font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
@@ -27,7 +28,7 @@
       font-size: 14px;
     }
     .container {
-      max-width: 980px;
+      max-width: 1020px;
       margin: 0 auto;
     }
     header {
@@ -66,6 +67,11 @@
       opacity: 0.5;
       cursor: not-allowed;
     }
+    button.primary {
+      background: var(--accent);
+      border-color: var(--accent);
+      color: #fff;
+    }
     button.success {
       background: var(--success);
       border-color: var(--success);
@@ -82,8 +88,10 @@
       font-size: 16px;
       margin: 0 0 10px 0;
       display: flex;
+      flex-wrap: wrap;
       align-items: center;
       justify-content: space-between;
+      gap: 8px;
     }
     .banner {
       background: var(--warn-bg);
@@ -95,6 +103,14 @@
       align-items: center;
       justify-content: space-between;
       gap: 12px;
+    }
+    .info-banner {
+      background: var(--accent-soft);
+      border-left: 4px solid var(--accent);
+      padding: 10px 14px;
+      border-radius: 4px;
+      margin-bottom: 14px;
+      font-size: 13px;
     }
     .stats-grid {
       display: grid;
@@ -116,6 +132,31 @@
     .stat-lbl {
       font-size: 12px;
       color: var(--muted);
+    }
+    .filter-controls {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 10px;
+      margin-bottom: 12px;
+      padding: 10px 12px;
+      background: #f6f8fa;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+    }
+    .filter-controls label {
+      font-weight: 600;
+      font-size: 13px;
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+    input[type="number"], select {
+      border: 1px solid var(--border);
+      border-radius: 5px;
+      padding: 4px 8px;
+      font-size: 13px;
+      background: #fff;
     }
     table {
       width: 100%;
@@ -145,6 +186,21 @@
       background: var(--success-soft);
       color: var(--success);
     }
+    .pill.star {
+      background: #fff8c5;
+      color: #9a6700;
+    }
+    pre {
+      background: var(--code-bg);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 10px 12px;
+      font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+      font-size: 12px;
+      overflow-x: auto;
+      max-height: 240px;
+      margin-top: 10px;
+    }
     .empty {
       color: var(--muted);
       font-style: italic;
@@ -156,8 +212,8 @@
   <div class="container">
     <header>
       <div>
-        <h1>Preview &amp; Activity Log</h1>
-        <span style="color: var(--muted); font-size: 13px;">Inspect Dry-Run plans, apply staged sorts, undo recent runs, and review history</span>
+        <h1>Preview, Filter Exporter &amp; Activity Log</h1>
+        <span style="color: var(--muted); font-size: 13px;">Inspect Dry-Run plans, export non-conflicting Thunderbird Message Filters, undo runs, and review history</span>
       </div>
       <div class="btn-row">
         <button id="refreshBtn">Refresh</button>
@@ -174,6 +230,37 @@
       </h2>
       <div id="previewContainer">
         <p class="empty">No Dry-Run preview staged. Enable <strong>Dry-Run / Preview Mode</strong> in Settings and run Auto-Sort on any folder to inspect planned changes here.</p>
+      </div>
+    </div>
+
+    <div class="card" id="filterExporterCard">
+      <h2>
+        <span>Complementary Message Filter Exporter (Non-Move / Conflict-Free)</span>
+        <div class="btn-row">
+          <button id="downloadDatBtn" disabled>Download msgFilterRules.dat Snippet</button>
+          <button id="downloadFilterJsonBtn" disabled>Export JSON</button>
+        </div>
+      </h2>
+      <div class="info-banner">
+        <strong>Canonical Architecture Guarantee:</strong> <em>Auto Hierarchical Sorter</em> retains 100% authority over folder creation and message moves. Exported rules only apply <strong>Add Tag</strong> or <strong>Star Message</strong> (holding priority mail in Inbox when <em>Skip Starred</em> is active) and strictly exclude platform relays (<code>zoom.us</code>, <code>zohocalendar.com</code>, etc.) to prevent conflicts.
+      </div>
+      <div class="filter-controls">
+        <label>
+          Min Domain Volume:
+          <input type="number" id="minFilterVolume" value="3" min="1" max="500" style="width:65px;" />
+        </label>
+        <label>
+          Default Action:
+          <select id="defaultFilterAction">
+            <option value="auto">Smart (Tag Brand + Star Priority/Finance)</option>
+            <option value="tag">Add Brand Tag Only</option>
+            <option value="star">Star Message Only (Inbox Hold)</option>
+          </select>
+        </label>
+        <button class="primary" id="regenerateFiltersBtn">Generate From Latest Sort Data</button>
+      </div>
+      <div id="filterExporterContainer">
+        <p class="empty">Run Auto-Sort (Live or Dry-Run) on any folder or account first to synthesize complementary non-move filter rules.</p>
       </div>
     </div>
 

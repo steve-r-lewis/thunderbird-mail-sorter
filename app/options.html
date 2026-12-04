@@ -169,9 +169,9 @@
 <body>
   <div class="container">
     <div class="header-row">
-      <h1>Auto Hierarchical Sorter — Settings (v3.2.0)</h1>
+      <h1>Auto Hierarchical Sorter — Settings (v3.3.0)</h1>
       <div class="btn-group">
-        <button id="dashboardBtn">Preview &amp; Activity Log</button>
+        <button id="dashboardBtn">Preview, Filter Exporter &amp; Log</button>
         <button id="helpBtn">User Guide &amp; Help</button>
       </div>
     </div>
@@ -226,7 +226,7 @@
         <input type="checkbox" id="skipStarred" />
         <div>
           <label for="skipStarred">Skip Starred / Flagged Messages</label>
-          <small>Keeps starred messages pinned in their current folder until unstarred.</small>
+          <small>Keeps starred messages pinned in their current folder until unstarred (works seamlessly with Star-based complementary filters).</small>
         </div>
       </div>
       <div class="field" style="max-width: 360px; margin-top: 6px;">
@@ -325,7 +325,7 @@
         <div class="field">
           <label for="relayDomains">Platform Relay Domains (comma or newline separated)</label>
           <textarea id="relayDomains"></textarea>
-          <small>Domains bypassed in favour of sender display name / subject-bridge resolution.</small>
+          <small>Domains bypassed in favour of sender display name / subject-bridge resolution (also excluded from Filter Exporter).</small>
         </div>
         <div class="field">
           <label for="protectedFolders">Custom Protected Folder Names (comma or newline separated)</label>

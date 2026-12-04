@@ -1,10 +1,9 @@
 // ============================================================================
-// Auto Hierarchical Sorter v3.2.0
-// Additions in v3.2.0:
-//   - Configurable Settle Delay (debounces multi-account mail fetch bursts)
-//   - Optional Quiet-Hours Window (supports both daytime e.g. 09:00-17:30 and
-//     overnight e.g. 22:00-07:00 windows, auto-flushing when quiet hours end)
-//   - Toolbar Badge & Popup support for queued Inboxes ("Run Queued Now")
+// Auto Hierarchical Sorter v3.3.0
+// Additions in v3.3.0:
+//   - Synthesizes non-move Complementary Filter Candidates (lastFilterCandidates)
+//     from sorted non-relay domains and Custom Brand Aliases on every Live or
+//     Dry-Run pass so dashboard.html can export conflict-free AddTag / Star rules
 // ============================================================================
 
 const DEFAULT_SETTINGS = {
@@ -87,8 +86,7 @@ let markedSourceFolder = null;
 let isRunning = false;
 let progressText = "";
 
-// Settle delay & quiet-hours scheduler state
-const pendingInboxFolders = new Map(); // folderPath -> MailFolder
+const pendingInboxFolders = new Map();
 let settleTimerId = null;
 let nextRunAt = null;
 let pendingReason = "";
@@ -121,8 +119,6 @@ function parseTimeToMinutes(hhmm, fallbackMinutes) {
   return h * 60 + m;
 }
 
-// Checks whether a Date falls inside the configured quiet-hours window
-// (handles both same-day e.g. 09:00-17:30 and overnight e.g. 22:00-07:00)
 function isWithinQuietHours(now = new Date()) {
   if (!RUNTIME.quietHoursEnabled) return false;
   const startMin = parseTimeToMinutes(RUNTIME.quietHoursStart, 9 * 60);
@@ -133,11 +129,9 @@ function isWithinQuietHours(now = new Date()) {
   if (startMin < endMin) {
     return curMin >= startMin && curMin < endMin;
   }
-  // Overnight wrap (e.g. 22:00 -> 07:00)
   return curMin >= startMin || curMin < endMin;
 }
 
-// Computes milliseconds until quiet hours end
 function msUntilQuietHoursEnd(now = new Date()) {
   const endMin = parseTimeToMinutes(RUNTIME.quietHoursEnd, 17 * 60 + 30);
   const endTarget = new Date(now.getTime());
@@ -201,7 +195,6 @@ async function flushPendingInboxQueue(ignoreQuietHours = false) {
   }
 
   if (isRunning) {
-    // Re-check shortly if a manual sort is currently active
     settleTimerId = setTimeout(() => flushPendingInboxQueue(ignoreQuietHours), 5000);
     return;
   }
@@ -213,7 +206,6 @@ async function flushPendingInboxQueue(ignoreQuietHours = false) {
 
   for (const inboxFolder of foldersToProcess) {
     try {
-      console.log(`[AutoSorter] Running settled auto-sort on "${inboxFolder.path}"...`);
       await runHierarchicalSort(inboxFolder);
     } catch (err) {
       console.error(`[AutoSorter] Scheduled auto-sort failed on "${inboxFolder.path}":`, err);
@@ -389,7 +381,7 @@ async function rebuildContextMenus() {
 
   browser.menus.create({
     id: "open-dashboard",
-    title: "Preview & Activity Log...",
+    title: "Preview, Filter Exporter & Activity Log...",
     contexts: ["folder_pane"]
   });
 
@@ -456,7 +448,6 @@ browser.runtime.onMessage.addListener(async (msg) => {
   }
 });
 
-// Live incoming mail trigger: debounces via settleDelaySeconds and respects quiet hours
 browser.messages.onNewMailReceived.addListener((folder) => {
   if (!RUNTIME.autoSortIncoming) return;
   if (folder.type !== "inbox") return;
@@ -540,7 +531,7 @@ browser.menus.onClicked.addListener(async (info) => {
 });
 
 // ============================================================================
-// Surgical Undo Last Sort (Chunked Restoration)
+// Surgical Undo Last Sort
 // ============================================================================
 
 async function findFolderByPath(accountId, targetPath) {
@@ -636,7 +627,7 @@ function passesActiveMailGuards(msg) {
 }
 
 // ============================================================================
-// Account & Subtree Unsort Utilities (Chunked Moves)
+// Account & Subtree Unsort Utilities
 // ============================================================================
 
 async function findAccountInbox(accountId) {
@@ -764,7 +755,7 @@ async function executeUnsortToInbox(candidateFolders, inboxFolder) {
 }
 
 // ============================================================================
-// Fine-Grained Folder Merge Remediation (With Self-Learning Alias Persistence)
+// Fine-Grained Folder Merge Remediation
 // ============================================================================
 
 async function recordLearnedAlias(sourceName, targetName) {
@@ -1129,13 +1120,13 @@ function resolveMessageIdentity(msg, parsed, existingFolderBySkel, identityGraph
     const subSender = fromDisp && !isGenericRelayDisplay(fromDisp) && fromDisp.toLowerCase() !== aliasTarget.toLowerCase()
       ? formatTitleTokens(fromDisp)
       : parsed.localPart;
-    return { brand: aliasTarget, localPart: subSender };
+    return { brand: aliasTarget, localPart: subSender, isAlias: true };
   }
 
   const { displayToBrand, subjectPhraseToBrand } = identityGraph;
 
   if (!isPlatformRelay(parsed.fullDomain)) {
-    return { brand: parsed.brand, localPart: parsed.localPart };
+    return { brand: parsed.brand, localPart: parsed.localPart, isAlias: false };
   }
 
   const fromDisp = parsed.displayName;
@@ -1145,7 +1136,7 @@ function resolveMessageIdentity(msg, parsed, existingFolderBySkel, identityGraph
   if (usableFromDisp && displayToBrand.has(fromKey)) {
     const orgName = displayToBrand.get(fromKey);
     const subSender = fromKey !== orgName.toLowerCase() ? formatTitleTokens(fromDisp) : null;
-    return { brand: orgName, localPart: subSender };
+    return { brand: orgName, localPart: subSender, isAlias: false };
   }
 
   for (const phrase of extractTwoWordPhrases(msg.subject)) {
@@ -1155,7 +1146,7 @@ function resolveMessageIdentity(msg, parsed, existingFolderBySkel, identityGraph
       const subSender = usableFromDisp && fromKey !== orgName.toLowerCase()
         ? formatTitleTokens(fromDisp)
         : null;
-      return { brand: orgName, localPart: subSender };
+      return { brand: orgName, localPart: subSender, isAlias: false };
     }
   }
 
@@ -1171,16 +1162,16 @@ function resolveMessageIdentity(msg, parsed, existingFolderBySkel, identityGraph
         const subSender = usableFromDisp && fromKey !== folderObj.name.toLowerCase()
           ? formatTitleTokens(fromDisp)
           : null;
-        return { brand: folderObj.name, localPart: subSender };
+        return { brand: folderObj.name, localPart: subSender, isAlias: false };
       }
     }
   }
 
   if (usableFromDisp) {
-    return { brand: fromDisp, localPart: null };
+    return { brand: fromDisp, localPart: null, isAlias: false };
   }
 
-  return { brand: parsed.brand, localPart: parsed.localPart };
+  return { brand: parsed.brand, localPart: parsed.localPart, isAlias: false };
 }
 
 // ============================================================================
@@ -1222,7 +1213,7 @@ async function getOrCreateChildFolder(parentFolder, targetName, isDryRun, create
 }
 
 // ============================================================================
-// Main Hierarchical Sort Pipeline (Pass 1A/1B + Pass 2 Subject + Pass 3 Year)
+// Main Hierarchical Sort Pipeline + Complementary Filter Candidate Collector
 // ============================================================================
 
 async function runHierarchicalSort(targetRootFolder, options = {}) {
@@ -1311,11 +1302,38 @@ async function runHierarchicalSort(targetRootFolder, options = {}) {
       }
 
       if (!domainBuckets.has(bucketKey)) {
-        domainBuckets.set(bucketKey, { existingFolder, brandName: resolvedName, items: [] });
+        domainBuckets.set(bucketKey, {
+          existingFolder,
+          brandName: resolvedName,
+          items: [],
+          nonRelayDomains: new Set(),
+          isAlias: identity.isAlias
+        });
       } else if (!existingFolder && resolvedName.length < domainBuckets.get(bucketKey).brandName.length) {
         domainBuckets.get(bucketKey).brandName = resolvedName;
       }
-      domainBuckets.get(bucketKey).items.push({ msg, localPart: identity.localPart });
+
+      const bucketObj = domainBuckets.get(bucketKey);
+      bucketObj.items.push({ msg, localPart: identity.localPart });
+      if (identity.isAlias) bucketObj.isAlias = true;
+
+      // Record non-relay issuing domains for conflict-free complementary filter synthesis
+      if (!isPlatformRelay(parsed.fullDomain)) {
+        bucketObj.nonRelayDomains.add(parsed.fullDomain);
+      }
+    }
+
+    // Build non-move Complementary Filter candidates from domainBuckets
+    const filterCandidates = [];
+    for (const bucket of domainBuckets.values()) {
+      if (bucket.nonRelayDomains.size === 0) continue;
+      filterCandidates.push({
+        brand: bucket.brandName,
+        domains: Array.from(bucket.nonRelayDomains).sort(),
+        count: bucket.items.length,
+        isAlias: bucket.isAlias,
+        sampleSubjects: bucket.items.slice(0, 3).map((it) => it.msg.subject || "")
+      });
     }
 
     // ========================================================================
@@ -1514,6 +1532,15 @@ async function runHierarchicalSort(targetRootFolder, options = {}) {
         }
       }
     }
+
+    // Save latest filter candidates alongside Dry-Run or Live results
+    await browser.storage.local.set({
+      lastFilterCandidates: {
+        timestamp: Date.now(),
+        rootPath: targetRootFolder.path,
+        items: filterCandidates
+      }
+    });
 
     // ========================================================================
     // Persist Dry-Run Preview OR Live Undo Journal + Activity Log
