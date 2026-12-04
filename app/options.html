@@ -193,7 +193,7 @@
         <div class="field">
           <label for="minSubjectCount">Minimum Emails for Subject Topic Subfolder (Pass 2)</label>
           <input type="number" id="minSubjectCount" min="2" max="100" />
-          <small>Minimum messages sharing a subject phrase to create a subfolder (default: 3).</small>
+          <small>Minimum messages sharing a subject phrase to create a subfolder (default: 3). A folder is only split once it holds at least 4&times; this many messages, and a topic must cover 5&ndash;60% of the folder.</small>
         </div>
         <div class="field">
           <label for="maxFolderDepth">Maximum Folder Nesting Depth</label>
@@ -254,7 +254,7 @@
         <input type="checkbox" id="enableSubjectSplit" />
         <div>
           <label for="enableSubjectSplit">Enable Subject Topic Subfolders (Pass 2)</label>
-          <small>Clusters recurring subject phrases inside leaf folders into topic subfolders.</small>
+          <small>Clusters recurring subject phrases inside sender folders into up to 6 topic subfolders. The sorted root folder itself is never split by subject, and topic folders are not split again.</small>
         </div>
       </div>
       <div class="checkbox-row">
@@ -353,7 +353,7 @@
         <div class="field">
           <label for="stopWords">Subject &amp; Brand Stop-Words (comma separated)</label>
           <textarea id="stopWords"></textarea>
-          <small>Common words excluded from topic folders and top-level brand names.</small>
+          <small>Common words excluded from topic folders and top-level brand names (a built-in list of common English words is always applied as well).</small>
         </div>
       </div>
     </div>
