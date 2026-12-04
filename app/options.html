@@ -169,7 +169,7 @@
 <body>
   <div class="container">
     <div class="header-row">
-      <h1>Auto Hierarchical Sorter — Settings (v3.6.0)</h1>
+      <h1>Auto Hierarchical Sorter — Settings (v3.6.1)</h1>
       <div class="btn-group">
         <button id="dashboardBtn">Preview, Filter Exporter &amp; Log</button>
         <button id="helpBtn">User Guide &amp; Help</button>
@@ -209,6 +209,11 @@
           <label for="moveBatchSize">POP3 / IMAP Move Batch Chunk Size</label>
           <input type="number" id="moveBatchSize" min="25" max="2000" />
           <small>Splits large moves into chunks of N messages so Thunderbird stays responsive (default: 250).</small>
+        </div>
+        <div class="field">
+          <label for="maxMessagesPerRun">Max Messages Per Run (0 = Unlimited)</label>
+          <input type="number" id="maxMessagesPerRun" min="0" max="100000" step="250" />
+          <small>Caps how many sortable emails are processed in a single pass (e.g. 2000 or 5000) so huge 10k–50k POP3 inboxes can be sorted in controlled batches.</small>
         </div>
       </div>
     </div>

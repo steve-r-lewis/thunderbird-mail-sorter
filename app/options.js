@@ -18,6 +18,7 @@ const DEFAULT_SETTINGS = {
   maxFolderDepth: 3,
   yearSplitThreshold: 0,
   moveBatchSize: 250,
+  maxMessagesPerRun: 0,
   skipUnread: false,
   skipStarred: true,
   minAgeDays: 0,
@@ -123,6 +124,7 @@ async function populateForm(settings) {
   document.getElementById("maxFolderDepth").value = settings.maxFolderDepth;
   document.getElementById("yearSplitThreshold").value = settings.yearSplitThreshold || 0;
   document.getElementById("moveBatchSize").value = settings.moveBatchSize || 250;
+  document.getElementById("maxMessagesPerRun").value = settings.maxMessagesPerRun || 0;
 
   document.getElementById("skipUnread").checked = Boolean(settings.skipUnread);
   document.getElementById("skipStarred").checked = Boolean(settings.skipStarred);
@@ -167,6 +169,7 @@ function readForm() {
     maxFolderDepth: Math.max(1, parseInt(document.getElementById("maxFolderDepth").value, 10) || 3),
     yearSplitThreshold: Math.max(0, parseInt(document.getElementById("yearSplitThreshold").value, 10) || 0),
     moveBatchSize: Math.max(25, parseInt(document.getElementById("moveBatchSize").value, 10) || 250),
+    maxMessagesPerRun: Math.max(0, parseInt(document.getElementById("maxMessagesPerRun").value, 10) || 0),
     skipUnread: document.getElementById("skipUnread").checked,
     skipStarred: document.getElementById("skipStarred").checked,
     minAgeDays: Math.max(0, parseInt(document.getElementById("minAgeDays").value, 10) || 0),

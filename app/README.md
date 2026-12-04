@@ -1,6 +1,5 @@
-# Auto Hierarchical Sorter v3.6.0
+# Auto Hierarchical Sorter v3.6.1
 
-## Release Notes (v3.6.0 — Large 10k+ Collection Hardening)
-- **Windows POP3 Folder Name & Handle Hardening (`getOrCreateChildFolder`):** Uses `parentFolder.id || parentFolder`, re-checks existing child folders on collision, and sanitizes Windows-reserved folder names (`CON`, `PRN`, `AUX`, `NUL`, `COM1`–`COM9`, `LPT1`–`LPT9`) and trailing dots/spaces that cause `NS_ERROR_UNEXPECTED` ("An unexpected error occurred") on POP3 `mbox` folders.
-- **10k+ Pagination & Event-Loop Yields:** Yields every 10 pagination pages in `getAllMessagesInFolder` and every 1,000 messages during Pass 1A grouping, caps per-folder Pass 2 topic scanning to 2,500 messages, and caps `lastUndoJournal` persistence at 3,000 entries.
-- **Stage-Level Error Diagnostics:** Reports the exact pipeline stage and folder path if any error occurs during a bulk sort.
+## Release Notes (v3.6.1 — Controlled Incremental Passes for 10k–50k Inboxes)
+- **Max Messages Per Run (`maxMessagesPerRun`):** Added a configurable cap in **Settings → Section 1** (`0` = Unlimited, or e.g. `2000` / `5000`) that limits how many sortable emails are processed in a single run after Active Mail Guards are applied.
+- **Deferred Count Reporting & Undo Compatibility:** Reports how many eligible messages were deferred to subsequent runs in both the **Dry-Run Preview** banner and **Activity Log**, and scales the undo journal limit up to `5,000` entries when `maxMessagesPerRun` is used.

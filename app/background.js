@@ -1,5 +1,5 @@
 /**
- * @fileoverview Background service script for Auto Hierarchical Sorter (v3.6.0).
+ * @fileoverview Background service script for Auto Hierarchical Sorter (v3.6.1).
  *
  * ============================================================================
  * ARCHITECTURE & STORAGE SCHEMA OVERVIEW (FOR HUMAN & MACHINE DEVELOPERS)
@@ -72,6 +72,7 @@ const DEFAULT_SETTINGS = {
   maxFolderDepth: 3,
   yearSplitThreshold: 0,
   moveBatchSize: 250,
+  maxMessagesPerRun: 0,
   skipUnread: false,
   skipStarred: true,
   minAgeDays: 0,
@@ -550,6 +551,7 @@ function buildRuntimeConfig(rawSettings) {
     maxFolderDepth: Math.max(1, Number(s.maxFolderDepth) || 3),
     yearSplitThreshold: Math.max(0, Number(s.yearSplitThreshold) || 0),
     moveBatchSize: Math.max(25, Number(s.moveBatchSize) || 250),
+    maxMessagesPerRun: Math.max(0, Number(s.maxMessagesPerRun) || 0),
     skipUnread: Boolean(s.skipUnread),
     skipStarred: Boolean(s.skipStarred),
     minAgeDays: Math.max(0, Number(s.minAgeDays) || 0),
@@ -2038,14 +2040,21 @@ async function runHierarchicalSort(targetRootFolder, options = {}) {
       rawMessages.push(...msgs);
     }
 
-    const allMessages = [];
+    const eligibleMessages = [];
     let skippedGuardCount = 0;
     for (const msg of rawMessages) {
       if (passesActiveMailGuards(msg)) {
-        allMessages.push(msg);
+        eligibleMessages.push(msg);
       } else {
         skippedGuardCount++;
       }
+    }
+
+    let allMessages = eligibleMessages;
+    let deferredCapCount = 0;
+    if (RUNTIME.maxMessagesPerRun > 0 && eligibleMessages.length > RUNTIME.maxMessagesPerRun) {
+      allMessages = eligibleMessages.slice(0, RUNTIME.maxMessagesPerRun);
+      deferredCapCount = eligibleMessages.length - allMessages.length;
     }
 
     currentStage = `Building identity graph (${allMessages.length} messages)`;
@@ -2394,21 +2403,25 @@ async function runHierarchicalSort(targetRootFolder, options = {}) {
           },
           scannedCount: rawMessages.length,
           skippedGuardCount,
+          deferredCapCount,
           entries: dryRunEntries
         }
       });
       await appendActivityLog(
         "Dry-Run",
         targetRootFolder.path,
-        `Staged ${totalMovedCount} planned moves across ${dryRunEntries.length} groups (${skippedGuardCount} skipped by guards)`
+        `Staged ${totalMovedCount} planned moves across ${dryRunEntries.length} groups` +
+        (deferredCapCount > 0 ? ` (${deferredCapCount} deferred by Max Messages Per Run cap)` : "") +
+        ` (${skippedGuardCount} skipped by guards)`
       );
       await openExtensionTab("dashboard.html");
     } else {
       if (undoMoves.length > 0) {
         currentStage = `Saving undo journal (${undoMoves.length} moves)`;
         try {
-          // Cap stored undo entries at 3,000 so 10k+ bulk runs never exceed storage write limits
-          const cappedMoves = undoMoves.slice(0, 3000);
+          // Cap stored undo entries at max(3,000, maxMessagesPerRun up to 5,000) so controlled passes remain undoable
+          const undoLimit = Math.min(5000, Math.max(3000, RUNTIME.maxMessagesPerRun || 3000));
+          const cappedMoves = undoMoves.slice(0, undoLimit);
           await browser.storage.local.set({
             lastUndoJournal: {
               timestamp: Date.now(),
@@ -2427,6 +2440,7 @@ async function runHierarchicalSort(targetRootFolder, options = {}) {
         targetRootFolder.path,
         `Sorted ${totalMovedCount} messages` +
         (totalFailedCount > 0 ? ` (${totalFailedCount} failed)` : "") +
+        (deferredCapCount > 0 ? ` (${deferredCapCount} deferred by Max Messages Per Run cap)` : "") +
         ` (${skippedGuardCount} skipped by guards)`
       );
     }
