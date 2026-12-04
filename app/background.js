@@ -1,5 +1,5 @@
 /**
- * @fileoverview Background service script for Auto Hierarchical Sorter (v3.5.1).
+ * @fileoverview Background service script for Auto Hierarchical Sorter (v3.5.2).
  *
  * ============================================================================
  * ARCHITECTURE & STORAGE SCHEMA OVERVIEW (FOR HUMAN & MACHINE DEVELOPERS)
@@ -469,13 +469,21 @@ async function moveMessagesInChunks(ids, destFolder, labelPrefix = "Moving") {
       await browser.messages.move(chunk, destFolder);
       movedCount += chunk.length;
     } catch (err) {
-      failedCount += chunk.length;
-      await reportIssue(
-        "Warning",
-        destFolder.path,
-        `Batch chunk failed (${chunk.length} messages)`,
-        err
-      );
+      // If a batch fails (e.g. one stale MessageHeader.id in the chunk), retry valid IDs one-by-one
+      for (const singleId of chunk) {
+        try {
+          await browser.messages.move([singleId], destFolder);
+          movedCount += 1;
+        } catch (singleErr) {
+          failedCount += 1;
+          await reportIssue(
+            "Warning",
+            destFolder.path,
+            `Skipped message id ${singleId}`,
+            singleErr
+          );
+        }
+      }
     }
     if (offset + chunkSize < total) {
       await yieldToEventLoop();
@@ -871,14 +879,45 @@ async function executeUndoLastSort() {
 
   setStatusBadge(true, "Undoing last sort...");
   try {
+    // Cache destination folder message lists so stale MessageHeader IDs
+    // (which Thunderbird can reassign after a move) can be matched by header metadata.
+    const destFolderCache = new Map();
+    async function resolveCurrentMessageId(item) {
+      try {
+        await browser.messages.get(item.id);
+        return item.id;
+      } catch (_notFound) {
+        if (!item.toPath) return null;
+        if (!destFolderCache.has(item.toPath)) {
+          const dstFolder = await findFolderByPath(journal.accountId, item.toPath);
+          const msgs = dstFolder ? await getAllMessagesInFolder(dstFolder) : [];
+          destFolderCache.set(item.toPath, msgs);
+        }
+        const candidates = destFolderCache.get(item.toPath) || [];
+        const targetTime = item.date || 0;
+        const match = candidates.find((m) => {
+          const mTime = m.date ? new Date(m.date).getTime() : 0;
+          return (m.subject || "") === (item.subject || "") &&
+            Math.abs(mTime - targetTime) <= 2000;
+        });
+        return match ? match.id : null;
+      }
+    }
+
     const byOrigin = new Map();
+    let unresolvedCount = 0;
     for (const item of journal.moves) {
+      const liveId = await resolveCurrentMessageId(item);
+      if (!liveId) {
+        unresolvedCount += 1;
+        continue;
+      }
       if (!byOrigin.has(item.fromPath)) byOrigin.set(item.fromPath, []);
-      byOrigin.get(item.fromPath).push(item.id);
+      byOrigin.get(item.fromPath).push(liveId);
     }
 
     let restoredCount = 0;
-    let failedCount = 0;
+    let failedCount = unresolvedCount;
     for (const [originPath, ids] of byOrigin.entries()) {
       const originFolder = await findFolderByPath(journal.accountId, originPath);
       if (originFolder) {
@@ -1990,7 +2029,14 @@ async function runHierarchicalSort(targetRootFolder, options = {}) {
         totalMovedCount += res.movedCount;
         totalFailedCount += res.failedCount;
         for (const m of msgs) {
-          undoMoves.push({ id: m.id, fromPath: m.folder.path });
+          undoMoves.push({
+            id: m.id,
+            fromPath: m.folder.path,
+            toPath: folder.path,
+            subject: m.subject || "",
+            date: m.date ? new Date(m.date).getTime() : 0,
+            author: m.author || ""
+          });
         }
       }
     }
@@ -2047,7 +2093,16 @@ async function runHierarchicalSort(targetRootFolder, options = {}) {
             totalFailedCount += res.failedCount;
             for (const id of remainingIds) {
               const m = msgById.get(id);
-              if (m) undoMoves.push({ id: m.id, fromPath: m.folder.path });
+              if (m) {
+                undoMoves.push({
+                  id: m.id,
+                  fromPath: m.folder.path,
+                  toPath: topicSubfolder.path,
+                  subject: m.subject || "",
+                  date: m.date ? new Date(m.date).getTime() : 0,
+                  author: m.author || ""
+                });
+              }
             }
           }
           remainingIds.forEach((id) => movedInPass2.add(id));
@@ -2094,7 +2149,14 @@ async function runHierarchicalSort(targetRootFolder, options = {}) {
               totalMovedCount += res.movedCount;
               totalFailedCount += res.failedCount;
               for (const m of yrMsgs) {
-                undoMoves.push({ id: m.id, fromPath: m.folder.path });
+                undoMoves.push({
+                  id: m.id,
+                  fromPath: m.folder.path,
+                  toPath: yrFolder.path,
+                  subject: m.subject || "",
+                  date: m.date ? new Date(m.date).getTime() : 0,
+                  author: m.author || ""
+                });
               }
             }
           }
