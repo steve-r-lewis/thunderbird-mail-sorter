@@ -1,12 +1,5 @@
 // ============================================================================
-// Auto Hierarchical Sorter for Thunderbird (WebExtension MV2)
-// Pipeline:
-//   1. Index existing folder subtree (respects nested taxonomy e.g. Screwfix/Electricfix)
-//   2. Build Cross-Message Identity Map (Display Name -> Brand & Subject Bridges)
-//   3. Pass 1A: Group by canonical domain OR resolved relay entity (e.g. zoom.us -> OutSkill)
-//   4. Pass 1B: Sub-group by local-part / relay sender (e.g. Me, Admin, Om-Asnani)
-//   5. Pass 2 : Cluster repeating subject phrases into topic subfolders
-//   6. Execute all moves in single-call batches per destination folder
+// Auto Hierarchical Sorter & Testing Rollback Utility (WebExtension MV2)
 // ============================================================================
 
 const CONFIG = {
@@ -20,7 +13,6 @@ const MULTI_PART_TLDS = new Set([
   "com.au", "net.au", "org.au", "co.nz", "co.za"
 ]);
 
-// Known third-party platforms/relays whose domain should NOT become a folder name
 const PLATFORM_RELAY_DOMAINS = new Set([
   "zoom.us", "zohocalendar.com", "eventbrite.com", "eventbrite.co.uk",
   "calendly.com", "meetup.com", "webcollect.org.uk", "patreon.com",
@@ -42,16 +34,36 @@ const STOP_WORDS = new Set([
   "now", "here", "today", "week", "month", "year", "order", "account", "hour", "reminder"
 ]);
 
-// --- Register Folder Right-Click Context Menu ---
+// --- Register Folder Right-Click Context Menus ---
 browser.menus.create({
   id: "auto-sort-tree",
   title: "Auto-Sort Folder Tree (Domain → Sender → Subject)",
   contexts: ["folder_pane"]
 });
 
+browser.menus.create({
+  id: "auto-sort-separator",
+  type: "separator",
+  contexts: ["folder_pane"]
+});
+
+browser.menus.create({
+  id: "rollback-keep-folders",
+  title: "Testing Rollback: Move All Subfolder Mail Here (Keep Empty Folders)",
+  contexts: ["folder_pane"]
+});
+
+browser.menus.create({
+  id: "rollback-delete-folders",
+  title: "Testing Rollback: Move All Subfolder Mail Here & Delete Empty Subfolders",
+  contexts: ["folder_pane"]
+});
+
 browser.menus.onClicked.addListener(async (info) => {
-  if (info.menuItemId === "auto-sort-tree" && info.selectedFolder) {
-    const root = info.selectedFolder;
+  if (!info.selectedFolder) return;
+  const root = info.selectedFolder;
+
+  if (info.menuItemId === "auto-sort-tree") {
     console.log(`[AutoSorter] Starting hierarchical sort on "${root.name}" (${root.path})...`);
     try {
       await runHierarchicalSort(root);
@@ -59,8 +71,66 @@ browser.menus.onClicked.addListener(async (info) => {
     } catch (err) {
       console.error("[AutoSorter] Error during sort:", err);
     }
+  } else if (info.menuItemId === "rollback-keep-folders") {
+    console.log(`[AutoSorter] Rolling back messages into "${root.name}" (keeping folders)...`);
+    try {
+      await rollbackSubtreeToRoot(root, false);
+      console.log(`[AutoSorter] Rollback complete.`);
+    } catch (err) {
+      console.error("[AutoSorter] Rollback error:", err);
+    }
+  } else if (info.menuItemId === "rollback-delete-folders") {
+    console.log(`[AutoSorter] Rolling back messages into "${root.name}" & removing empty subfolders...`);
+    try {
+      await rollbackSubtreeToRoot(root, true);
+      console.log(`[AutoSorter] Rollback and cleanup complete.`);
+    } catch (err) {
+      console.error("[AutoSorter] Rollback error:", err);
+    }
   }
 });
+
+// ============================================================================
+// Testing Rollback Utility (Reverses Sort Back Into Selected Target Folder)
+// ============================================================================
+
+async function rollbackSubtreeToRoot(targetRootFolder, deleteEmptySubfolders) {
+  const allFolders = await collectSubtree(targetRootFolder);
+  // Exclude the target root folder itself; process deepest folders first
+  const subFolders = allFolders
+    .filter((f) => f.path !== targetRootFolder.path)
+    .sort((a, b) => b.path.length - a.path.length);
+
+  let totalMoved = 0;
+
+  for (const sub of subFolders) {
+    const msgs = await getAllMessagesInFolder(sub);
+    if (msgs.length > 0) {
+      const ids = msgs.map((m) => m.id);
+      console.log(`[AutoSorter] Rollback: Moving ${ids.length} messages from ${sub.path} -> ${targetRootFolder.path}`);
+      await browser.messages.move(ids, targetRootFolder);
+      totalMoved += ids.length;
+    }
+  }
+
+  console.log(`[AutoSorter] Rollback moved ${totalMoved} total messages into "${targetRootFolder.name}".`);
+
+  if (deleteEmptySubfolders) {
+    // Re-walk deepest-first to delete only folders that are now completely empty
+    for (const sub of subFolders) {
+      try {
+        const remainingMsgs = await getAllMessagesInFolder(sub);
+        const remainingChildren = await browser.folders.getSubFolders(sub, false);
+        if (remainingMsgs.length === 0 && remainingChildren.length === 0) {
+          console.log(`[AutoSorter] Rollback: Deleting empty folder ${sub.path}`);
+          await browser.folders.delete(sub);
+        }
+      } catch (err) {
+        console.warn(`[AutoSorter] Could not delete folder ${sub.path}:`, err);
+      }
+    }
+  }
+}
 
 // ============================================================================
 // Domain, Display Name & Sender Canonicalization Helpers
@@ -157,7 +227,6 @@ function parseAuthorAddress(author) {
 
   const brand = formatTitleTokens(rootName);
 
-  // Strip +aliases and trailing numeric IDs (e.g. bounce+123 -> bounce)
   const cleanLocal = rawLocal
     .split("+")[0]
     .replace(/[._-]*\d+$/, "")
@@ -180,15 +249,13 @@ function parseAuthorAddress(author) {
 // ============================================================================
 
 function buildIdentityGraph(allMessages, existingFolderBySkel) {
-  const displayToBrand = new Map(); // lowercase displayName -> canonical Brand Name
+  const displayToBrand = new Map();
 
-  // Pass A: Learn from direct (non-relay) emails (e.g. "Om Asnani <om@outskill.com>" -> "OutSkill")
   for (const msg of allMessages) {
     const parsed = parseAuthorAddress(msg.author || "");
     if (!parsed || isPlatformRelay(parsed.fullDomain) || !parsed.displayName) continue;
 
     const dispKey = parsed.displayName.toLowerCase();
-    // Skip generic display names that match the brand itself
     if (dispKey === parsed.brand.toLowerCase()) continue;
 
     const skel = getDomainSkeleton(parsed.brand);
@@ -202,8 +269,6 @@ function buildIdentityGraph(allMessages, existingFolderBySkel) {
     displayToBrand.set(dispKey, resolvedBrand);
   }
 
-  // Pass B: Learn from relay messages whose To/Recipients header names an existing folder
-  // (e.g. From: "Om Asnani <no-reply@zoom.us>", To: "OUTSKILL <no-reply@zoom.us>" -> links "Om Asnani" to "OutSkill")
   for (const msg of allMessages) {
     const parsed = parseAuthorAddress(msg.author || "");
     if (!parsed || !isPlatformRelay(parsed.fullDomain) || !parsed.displayName) continue;
@@ -235,14 +300,12 @@ function resolveMessageIdentity(msg, parsed, existingFolderBySkel, displayToBran
   const fromDisp = parsed.displayName;
   const fromKey = fromDisp ? fromDisp.toLowerCase() : null;
 
-  // 1. Check learned Display Name -> Organisation graph (e.g. "Om Asnani" -> "OutSkill")
   if (fromKey && displayToBrand.has(fromKey)) {
     const orgName = displayToBrand.get(fromKey);
     const subSender = fromKey !== orgName.toLowerCase() ? formatTitleTokens(fromDisp) : null;
     return { brand: orgName, localPart: subSender, isRelayResolved: true };
   }
 
-  // 2. Check From display name & To display names directly against existing subtree folders
   const candidateNames = [
     fromDisp,
     ...(msg.recipients || []).map(extractDisplayName)
@@ -260,7 +323,6 @@ function resolveMessageIdentity(msg, parsed, existingFolderBySkel, displayToBran
     }
   }
 
-  // 3. Fallback for unknown relay senders: file under Display Name instead of "Zoom" / "Webcollect"
   if (fromDisp) {
     return { brand: fromDisp, localPart: null, isRelayResolved: true };
   }
@@ -347,9 +409,8 @@ function extractCandidateTopics(subject) {
 // ============================================================================
 
 async function runHierarchicalSort(targetRootFolder) {
-  // 1. Index the entire subtree once (excluding targetRootFolder itself from brand matching)
   const subtreeFolders = await collectSubtree(targetRootFolder);
-  const existingFolderBySkel = new Map(); // skeleton -> MailFolder
+  const existingFolderBySkel = new Map();
 
   for (const f of subtreeFolders) {
     if (f.path === targetRootFolder.path) continue;
@@ -359,14 +420,12 @@ async function runHierarchicalSort(targetRootFolder) {
     }
   }
 
-  // 2. Collect all messages across the subtree (header-only via .msf index)
   const allMessages = [];
   for (const folder of subtreeFolders) {
     const msgs = await getAllMessagesInFolder(folder);
     allMessages.push(...msgs);
   }
 
-  // 3. Build Cross-Message Display Name -> Brand identity graph
   const displayToBrand = buildIdentityGraph(allMessages, existingFolderBySkel);
 
   console.log(
@@ -376,8 +435,7 @@ async function runHierarchicalSort(targetRootFolder) {
   // ==========================================================================
   // PASS 1A: Canonical Domain & Relay Entity Grouping
   // ==========================================================================
-  const newBrandSkels = new Map(); // skel -> canonicalBrandName
-  // key -> { existingFolder: MailFolder | null, brandName: string, items: [{ msg, localPart }] }
+  const newBrandSkels = new Map();
   const domainBuckets = new Map();
 
   for (const msg of allMessages) {
@@ -391,7 +449,6 @@ async function runHierarchicalSort(targetRootFolder) {
     let existingFolder = null;
     let resolvedName = identity.brand;
 
-    // Check existing subtree folders first (e.g. Screwfix/Electricfix or Learning/OutSkill)
     for (const [exSkel, folderObj] of existingFolderBySkel.entries()) {
       if (areRelatedBrands(skel, exSkel)) {
         bucketKey = `existing:${folderObj.path}`;
@@ -401,7 +458,6 @@ async function runHierarchicalSort(targetRootFolder) {
       }
     }
 
-    // Otherwise check newly discovered brands in this run (merges .uk and .co.uk)
     if (!bucketKey) {
       for (const [newSkel, canonName] of newBrandSkels.entries()) {
         if (areRelatedBrands(skel, newSkel)) {
@@ -426,8 +482,8 @@ async function runHierarchicalSort(targetRootFolder) {
   // ==========================================================================
   // PASS 1B: Local-Part / Relay Sender Sub-Clustering & Batched Move Execution
   // ==========================================================================
-  const movePlan = new Map(); // folderPath -> { folder: MailFolder, ids: number[] }
-  const foldersForSubjectPass = new Map(); // folderPath -> MailFolder
+  const movePlan = new Map();
+  const foldersForSubjectPass = new Map();
   foldersForSubjectPass.set(targetRootFolder.path, targetRootFolder);
 
   function queueMove(destFolder, msg) {
@@ -450,7 +506,6 @@ async function runHierarchicalSort(targetRootFolder) {
 
     foldersForSubjectPass.set(domainFolder.path, domainFolder);
 
-    // Group items within this domain by local-part / relay host (e.g., "Me", "Admin", "Om-Asnani")
     const localGroups = new Map();
     const ungroupedMsgs = [];
 
@@ -489,7 +544,6 @@ async function runHierarchicalSort(targetRootFolder) {
     }
   }
 
-  // Execute all Pass 1 moves in single batched calls per destination
   for (const { folder, ids } of movePlan.values()) {
     if (ids.length > 0) {
       console.log(`[AutoSorter] Pass 1: Moving ${ids.length} messages -> ${folder.path}`);
@@ -504,7 +558,7 @@ async function runHierarchicalSort(targetRootFolder) {
     const folderMessages = await getAllMessagesInFolder(folder);
     if (folderMessages.length < CONFIG.MIN_SUBJECT_COUNT) continue;
 
-    const topicMap = new Map(); // topic -> [messageId]
+    const topicMap = new Map();
 
     for (const msg of folderMessages) {
       const topics = extractCandidateTopics(msg.subject);

@@ -1,8 +1,8 @@
 {
   "manifest_version": 2,
   "name": "Auto Hierarchical Sorter",
-  "version": "2.2.0",
-  "description": "Recursively auto-sorts Thunderbird folders by issuing domain, platform relay identity linking, sender local-part, and repeating subject topics.",
+  "version": "2.3.0",
+  "description": "Recursively auto-sorts Thunderbird folders and includes a testing rollback utility to flatten folders back into the target root.",
   "permissions": [
     "accountsRead",
     "accountsFolders",
