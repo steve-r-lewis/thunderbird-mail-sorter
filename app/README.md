@@ -1,5 +1,5 @@
-# Auto Hierarchical Sorter v3.3.0
+# Auto Hierarchical Sorter v3.4.0
 
-## New in v3.3.0
-- **Complementary Message Filter Exporter (`dashboard.html`):** Synthesizes non-move Thunderbird Message Filter rules (`Add Tag` and `Star Message`) from your sorted non-relay domains and Custom Brand Aliases—preserving **Auto Hierarchical Sorter** as the canonical, single-owner authority for all folder creation and message moves.
-- **One-Click Exports:** Preview and download native Thunderbird `msgFilterRules.dat` snippets or structured JSON directly from **Preview, Filter Exporter & Activity Log**.
+## New in v3.4.0
+- **Centralised Error & Warning Reporting (`reportIssue`):** Records errors, partial batch-move failures, and skipped folder deletions into `activityLog` and surfaces an alert banner in both the toolbar popup (`popup.html`) and the Preview, Filter Exporter & Activity Log tab (`dashboard.html`).
+- **Exact Batch Accounting:** `moveMessagesInChunks` reports exact moved vs. failed counts across Sort, Unsort, Merge, and Undo passes.

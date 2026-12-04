@@ -7,6 +7,16 @@ async function refreshPopup() {
   const undoLabel = document.getElementById("undoLabel");
   const pendingBtn = document.getElementById("runPendingBtn");
   const pendingLabel = document.getElementById("runPendingLabel");
+  const issueBanner = document.getElementById("issueBanner");
+  const issueMessage = document.getElementById("issueMessage");
+
+  if (state.lastIssue) {
+    issueBanner.style.display = "block";
+    issueBanner.className = state.lastIssue.level === "Error" ? "alert-box" : "alert-box warn";
+    issueMessage.textContent = `${state.lastIssue.level}: ${state.lastIssue.summary}`;
+  } else {
+    issueBanner.style.display = "none";
+  }
 
   if (state.isRunning) {
     statusEl.textContent = `Running: ${state.progressText || "Processing..."}`;
@@ -43,6 +53,16 @@ async function refreshPopup() {
     undoLabel.textContent = "Undo Last Sort (Nothing to Undo)";
   }
 }
+
+document.getElementById("dismissIssueBtn").addEventListener("click", async () => {
+  await browser.runtime.sendMessage({ type: "CLEAR_LAST_ISSUE" });
+  await refreshPopup();
+});
+
+document.getElementById("viewIssueLogBtn").addEventListener("click", async () => {
+  await browser.runtime.sendMessage({ type: "OPEN_DASHBOARD" });
+  window.close();
+});
 
 document.getElementById("openDashboardBtn").addEventListener("click", async () => {
   await browser.runtime.sendMessage({ type: "OPEN_DASHBOARD" });

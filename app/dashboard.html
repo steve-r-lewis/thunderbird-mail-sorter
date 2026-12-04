@@ -16,6 +16,9 @@
       --success-soft: #dafbe1;
       --warn-bg: #fff8c5;
       --warn-border: #d4a72c;
+      --err-bg: #ffebe9;
+      --err-border: #cf222e;
+      --err-text: #82071e;
       --code-bg: #f6f8fa;
     }
     body {
@@ -104,6 +107,25 @@
       justify-content: space-between;
       gap: 12px;
     }
+    .issue-banner {
+      display: none;
+      background: var(--err-bg);
+      border: 1px solid var(--err-border);
+      border-left: 4px solid var(--err-border);
+      color: var(--err-text);
+      padding: 11px 14px;
+      border-radius: 6px;
+      margin-bottom: 16px;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+    }
+    .issue-banner.warn {
+      background: var(--warn-bg);
+      border-color: var(--warn-border);
+      border-left-color: var(--warn-border);
+      color: #633c01;
+    }
     .info-banner {
       background: var(--accent-soft);
       border-left: 4px solid var(--accent);
@@ -190,6 +212,14 @@
       background: #fff8c5;
       color: #9a6700;
     }
+    .pill.error {
+      background: var(--err-bg);
+      color: var(--err-text);
+    }
+    .pill.warning {
+      background: var(--warn-bg);
+      color: #633c01;
+    }
     pre {
       background: var(--code-bg);
       border: 1px solid var(--border);
@@ -213,7 +243,7 @@
     <header>
       <div>
         <h1>Preview, Filter Exporter &amp; Activity Log</h1>
-        <span style="color: var(--muted); font-size: 13px;">Inspect Dry-Run plans, export non-conflicting Thunderbird Message Filters, undo runs, and review history</span>
+        <span style="color: var(--muted); font-size: 13px;">Inspect Dry-Run plans, errors &amp; warnings, export non-conflicting filters, and undo runs</span>
       </div>
       <div class="btn-row">
         <button id="refreshBtn">Refresh</button>
@@ -222,6 +252,13 @@
         <button id="helpBtn">Help</button>
       </div>
     </header>
+
+    <div class="issue-banner" id="issueBanner">
+      <div>
+        <strong id="issueTitle">Alert:</strong> <span id="issueText"></span>
+      </div>
+      <button id="clearIssueBtn">Clear Alert</button>
+    </div>
 
     <div class="card" id="previewCard">
       <h2>
@@ -242,7 +279,7 @@
         </div>
       </h2>
       <div class="info-banner">
-        <strong>Canonical Architecture Guarantee:</strong> <em>Auto Hierarchical Sorter</em> retains 100% authority over folder creation and message moves. Exported rules only apply <strong>Add Tag</strong> or <strong>Star Message</strong> (holding priority mail in Inbox when <em>Skip Starred</em> is active) and strictly exclude platform relays (<code>zoom.us</code>, <code>zohocalendar.com</code>, etc.) to prevent conflicts.
+        <strong>Canonical Architecture Guarantee:</strong> <em>Auto Hierarchical Sorter</em> retains 100% authority over folder creation and message moves. Exported rules only apply <strong>Add Tag</strong> or <strong>Star Message</strong> and strictly exclude platform relays (<code>zoom.us</code>, <code>zohocalendar.com</code>, etc.) to prevent conflicts.
       </div>
       <div class="filter-controls">
         <label>
@@ -266,11 +303,11 @@
 
     <div class="card">
       <h2>
-        <span>Recent Activity History</span>
+        <span>Recent Activity, Warnings &amp; Error Log</span>
         <button id="clearLogBtn">Clear History</button>
       </h2>
       <div id="historyContainer">
-        <p class="empty">No sort or unsort runs recorded yet.</p>
+        <p class="empty">No sort, unsort, warning, or error events recorded yet.</p>
       </div>
     </div>
   </div>

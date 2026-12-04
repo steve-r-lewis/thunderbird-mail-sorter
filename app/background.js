@@ -1,9 +1,11 @@
 // ============================================================================
-// Auto Hierarchical Sorter v3.3.0
-// Additions in v3.3.0:
-//   - Synthesizes non-move Complementary Filter Candidates (lastFilterCandidates)
-//     from sorted non-relay domains and Custom Brand Aliases on every Live or
-//     Dry-Run pass so dashboard.html can export conflict-free AddTag / Star rules
+// Auto Hierarchical Sorter v3.4.0
+// Additions in v3.4.0:
+//   - Centralised reportIssue(level, target, message, err) recording structured
+//     Error and Warning entries to activityLog + lastIssue alert state
+//   - Partial-chunk failure accounting in moveMessagesInChunks() so failed
+//     chunks never fail silently
+//   - CLEAR_LAST_ISSUE message handler for popup & dashboard alert banners
 // ============================================================================
 
 const DEFAULT_SETTINGS = {
@@ -109,6 +111,40 @@ function setStatusBadge(running, text = "") {
   updateBadgeState();
 }
 
+async function appendActivityLog(action, target, summary) {
+  const data = await browser.storage.local.get({ activityLog: [] });
+  const log = Array.isArray(data.activityLog) ? data.activityLog : [];
+  log.unshift({
+    timestamp: Date.now(),
+    action,
+    target,
+    summary
+  });
+  await browser.storage.local.set({ activityLog: log.slice(0, 75) });
+}
+
+// Centralised Error & Warning reporting helper for UI banners and activity log
+async function reportIssue(level, target, detail, err = null) {
+  const errMsg = err && err.message ? err.message : (err ? String(err) : "");
+  const fullSummary = errMsg ? `${detail} (${errMsg})` : detail;
+
+  if (level === "Error") {
+    console.error(`[AutoSorter][ERROR] ${target}: ${fullSummary}`, err || "");
+  } else {
+    console.warn(`[AutoSorter][WARN] ${target}: ${fullSummary}`);
+  }
+
+  await appendActivityLog(level, target || "Global", fullSummary);
+  await browser.storage.local.set({
+    lastIssue: {
+      timestamp: Date.now(),
+      level,
+      target: target || "Global",
+      summary: fullSummary
+    }
+  });
+}
+
 function parseTimeToMinutes(hhmm, fallbackMinutes) {
   if (!hhmm || typeof hhmm !== "string") return fallbackMinutes;
   const parts = hhmm.split(":");
@@ -208,7 +244,7 @@ async function flushPendingInboxQueue(ignoreQuietHours = false) {
     try {
       await runHierarchicalSort(inboxFolder);
     } catch (err) {
-      console.error(`[AutoSorter] Scheduled auto-sort failed on "${inboxFolder.path}":`, err);
+      await reportIssue("Error", inboxFolder.path, "Scheduled auto-sort failed", err);
     }
   }
 }
@@ -217,23 +253,38 @@ function yieldToEventLoop() {
   return new Promise((resolve) => setTimeout(resolve, 15));
 }
 
+// Moves message IDs in bounded chunks and returns { movedCount, failedCount }
 async function moveMessagesInChunks(ids, destFolder, labelPrefix = "Moving") {
-  if (!ids || ids.length === 0) return;
+  if (!ids || ids.length === 0) return { movedCount: 0, failedCount: 0 };
   const chunkSize = RUNTIME.moveBatchSize || 250;
-
-  if (ids.length <= chunkSize) {
-    await browser.messages.move(ids, destFolder);
-    return;
-  }
-
+  let movedCount = 0;
+  let failedCount = 0;
   const total = ids.length;
+
   for (let offset = 0; offset < total; offset += chunkSize) {
     const chunk = ids.slice(offset, offset + chunkSize);
     const done = Math.min(offset + chunk.length, total);
-    setStatusBadge(true, `${labelPrefix} ${destFolder.name} (${done}/${total})...`);
-    await browser.messages.move(chunk, destFolder);
-    await yieldToEventLoop();
+    if (total > chunkSize) {
+      setStatusBadge(true, `${labelPrefix} ${destFolder.name} (${done}/${total})...`);
+    }
+    try {
+      await browser.messages.move(chunk, destFolder);
+      movedCount += chunk.length;
+    } catch (err) {
+      failedCount += chunk.length;
+      await reportIssue(
+        "Warning",
+        destFolder.path,
+        `Batch chunk failed (${chunk.length} messages)`,
+        err
+      );
+    }
+    if (offset + chunkSize < total) {
+      await yieldToEventLoop();
+    }
   }
+
+  return { movedCount, failedCount };
 }
 
 function parseTokenList(raw) {
@@ -294,18 +345,6 @@ function buildRuntimeConfig(rawSettings) {
     ignoredLocalParts: parseTokenList(s.ignoredLocalParts),
     stopWords: parseTokenList(s.stopWords)
   };
-}
-
-async function appendActivityLog(action, target, summary) {
-  const data = await browser.storage.local.get({ activityLog: [] });
-  const log = Array.isArray(data.activityLog) ? data.activityLog : [];
-  log.unshift({
-    timestamp: Date.now(),
-    action,
-    target,
-    summary
-  });
-  await browser.storage.local.set({ activityLog: log.slice(0, 50) });
 }
 
 async function openExtensionTab(pageName) {
@@ -408,7 +447,11 @@ reloadSettingsAndMenus();
 
 browser.runtime.onMessage.addListener(async (msg) => {
   if (msg.type === "GET_STATUS") {
-    const data = await browser.storage.local.get({ activityLog: [], lastUndoJournal: null });
+    const data = await browser.storage.local.get({
+      activityLog: [],
+      lastUndoJournal: null,
+      lastIssue: null
+    });
     return {
       isRunning,
       progressText,
@@ -419,8 +462,13 @@ browser.runtime.onMessage.addListener(async (msg) => {
       inQuietHours: isWithinQuietHours(new Date()),
       quietHoursWindow: `${RUNTIME.quietHoursStart}–${RUNTIME.quietHoursEnd}`,
       lastActivity: (data.activityLog && data.activityLog[0]) || null,
+      lastIssue: data.lastIssue || null,
       undoCount: data.lastUndoJournal?.moves?.length || 0
     };
+  }
+  if (msg.type === "CLEAR_LAST_ISSUE") {
+    await browser.storage.local.set({ lastIssue: null });
+    return { ok: true };
   }
   if (msg.type === "FLUSH_PENDING_NOW") {
     await flushPendingInboxQueue(true);
@@ -483,14 +531,18 @@ browser.menus.onClicked.addListener(async (info) => {
         ? selectedFolder
         : await findAccountInbox(selectedAccount.id);
 
-      if (!targetRoot || isProtectedSpecialFolder(targetRoot)) {
-        console.warn("[AutoSorter] Cannot sort a protected special folder.");
+      if (!targetRoot) {
+        await reportIssue("Error", selectedAccount?.name || "Account", "Could not locate account Inbox");
+        return;
+      }
+      if (isProtectedSpecialFolder(targetRoot)) {
+        await reportIssue("Warning", targetRoot.path, "Skipped sorting a protected special folder");
         return;
       }
       pendingInboxFolders.delete(targetRoot.path);
       await runHierarchicalSort(targetRoot);
     } catch (err) {
-      console.error("[AutoSorter] Error during sort:", err);
+      await reportIssue("Error", selectedFolder?.path || selectedAccount?.name || "Sort", "Hierarchical sort failed", err);
       setStatusBadge(false);
     }
   } else if (info.menuItemId === "unsort-to-inbox") {
@@ -501,12 +553,12 @@ browser.menus.onClicked.addListener(async (info) => {
         await unsortSubtreeToInbox(selectedFolder);
       }
     } catch (err) {
-      console.error("[AutoSorter] Error during unsort:", err);
+      await reportIssue("Error", selectedFolder?.path || selectedAccount?.name || "Unsort", "Unsort to Inbox failed", err);
       setStatusBadge(false);
     }
   } else if (info.menuItemId === "merge-mark-source" && selectedFolder) {
     if (isProtectedSpecialFolder(selectedFolder) || selectedFolder.type === "inbox") {
-      console.warn("[AutoSorter] Cannot mark Inbox or a protected folder for merge.");
+      await reportIssue("Warning", selectedFolder.path, "Cannot mark Inbox or a protected folder for merge");
       return;
     }
     markedSourceFolder = selectedFolder;
@@ -515,7 +567,10 @@ browser.menus.onClicked.addListener(async (info) => {
       enabled: true
     });
   } else if (info.menuItemId === "merge-into-target" && markedSourceFolder && selectedFolder) {
-    if (markedSourceFolder.path === selectedFolder.path) return;
+    if (markedSourceFolder.path === selectedFolder.path) {
+      await reportIssue("Warning", selectedFolder.path, "Source and destination folders are identical");
+      return;
+    }
     try {
       await mergeFolderIntoTarget(markedSourceFolder, selectedFolder);
       markedSourceFolder = null;
@@ -524,7 +579,7 @@ browser.menus.onClicked.addListener(async (info) => {
         enabled: false
       });
     } catch (err) {
-      console.error("[AutoSorter] Merge remediation failed:", err);
+      await reportIssue("Error", `${markedSourceFolder.name} → ${selectedFolder.name}`, "Folder merge failed", err);
       setStatusBadge(false);
     }
   }
@@ -567,11 +622,16 @@ async function executeUndoLastSort() {
     }
 
     let restoredCount = 0;
+    let failedCount = 0;
     for (const [originPath, ids] of byOrigin.entries()) {
       const originFolder = await findFolderByPath(journal.accountId, originPath);
       if (originFolder) {
-        await moveMessagesInChunks(ids, originFolder, "Restoring");
-        restoredCount += ids.length;
+        const res = await moveMessagesInChunks(ids, originFolder, "Restoring");
+        restoredCount += res.movedCount;
+        failedCount += res.failedCount;
+      } else {
+        failedCount += ids.length;
+        await reportIssue("Warning", originPath, `Original folder no longer exists (${ids.length} messages not moved)`);
       }
     }
 
@@ -579,15 +639,27 @@ async function executeUndoLastSort() {
     for (const p of createdPaths) {
       const folderObj = await findFolderByPath(journal.accountId, p);
       if (!folderObj || isProtectedSpecialFolder(folderObj) || folderObj.type === "inbox") continue;
-      const remMsgs = await getAllMessagesInFolder(folderObj);
-      const remSubs = await browser.folders.getSubFolders(folderObj, false);
-      if (remMsgs.length === 0 && remSubs.length === 0) {
-        await browser.folders.delete(folderObj);
+      try {
+        const remMsgs = await getAllMessagesInFolder(folderObj);
+        const remSubs = await browser.folders.getSubFolders(folderObj, false);
+        if (remMsgs.length === 0 && remSubs.length === 0) {
+          await browser.folders.delete(folderObj);
+        }
+      } catch (err) {
+        await reportIssue("Warning", folderObj.path, "Could not delete folder during undo", err);
       }
     }
 
     await browser.storage.local.set({ lastUndoJournal: null });
-    await appendActivityLog("Undo", journal.rootPath, `Restored ${restoredCount} messages to original folders`);
+    await appendActivityLog(
+      "Undo",
+      journal.rootPath,
+      failedCount > 0
+        ? `Restored ${restoredCount} messages; ${failedCount} failed`
+        : `Restored ${restoredCount} messages to original folders`
+    );
+  } catch (err) {
+    await reportIssue("Error", journal.rootPath, "Undo Last Sort encountered an error", err);
   } finally {
     setStatusBadge(false);
   }
@@ -690,15 +762,24 @@ async function collectSafeSubtree(rootFolder) {
 
 async function unsortAccountToInbox(accountId) {
   const inboxFolder = await findAccountInbox(accountId);
-  if (!inboxFolder) return;
+  if (!inboxFolder) {
+    await reportIssue("Error", accountId, "Could not locate account Inbox for unsort");
+    return;
+  }
   const allSafeFolders = await collectSafeAccountFolders(accountId);
   await executeUnsortToInbox(allSafeFolders, inboxFolder);
 }
 
 async function unsortSubtreeToInbox(targetFolder) {
-  if (isProtectedSpecialFolder(targetFolder)) return;
+  if (isProtectedSpecialFolder(targetFolder)) {
+    await reportIssue("Warning", targetFolder.path, "Skipped unsorting a protected folder");
+    return;
+  }
   const inboxFolder = await findAccountInbox(targetFolder.accountId);
-  if (!inboxFolder) return;
+  if (!inboxFolder) {
+    await reportIssue("Error", targetFolder.path, "Could not locate account Inbox for unsort");
+    return;
+  }
   const allSafeFolders = await collectSafeSubtree(targetFolder);
   await executeUnsortToInbox(allSafeFolders, inboxFolder);
 }
@@ -711,6 +792,7 @@ async function executeUnsortToInbox(candidateFolders, inboxFolder) {
       .sort((a, b) => b.path.length - a.path.length);
 
     let totalMoved = 0;
+    let totalFailed = 0;
     let deletedFolders = 0;
 
     for (const folder of deepestFirst) {
@@ -718,9 +800,12 @@ async function executeUnsortToInbox(candidateFolders, inboxFolder) {
       if (msgs.length > 0) {
         const ids = msgs.map((m) => m.id);
         if (!RUNTIME.dryRunMode) {
-          await moveMessagesInChunks(ids, inboxFolder, "Unsorting");
+          const res = await moveMessagesInChunks(ids, inboxFolder, "Unsorting");
+          totalMoved += res.movedCount;
+          totalFailed += res.failedCount;
+        } else {
+          totalMoved += ids.length;
         }
-        totalMoved += ids.length;
       }
     }
 
@@ -740,14 +825,16 @@ async function executeUnsortToInbox(candidateFolders, inboxFolder) {
           deletedFolders++;
         }
       } catch (err) {
-        console.warn(`[AutoSorter] Could not delete folder ${folder.path}:`, err);
+        await reportIssue("Warning", folder.path, "Could not delete folder during unsort", err);
       }
     }
 
     await appendActivityLog(
       RUNTIME.dryRunMode ? "Dry-Run Unsort" : "Unsort",
       inboxFolder.path,
-      `${RUNTIME.dryRunMode ? "Would move" : "Moved"} ${totalMoved} messages to Inbox, ${RUNTIME.dryRunMode ? "would delete" : "deleted"} ${deletedFolders} empty folders`
+      `${RUNTIME.dryRunMode ? "Would move" : "Moved"} ${totalMoved} messages to Inbox` +
+      (totalFailed > 0 ? ` (${totalFailed} failed)` : "") +
+      `, ${RUNTIME.dryRunMode ? "would delete" : "deleted"} ${deletedFolders} empty folders`
     );
   } finally {
     setStatusBadge(false);
@@ -777,10 +864,17 @@ async function mergeFolderIntoTarget(sourceFolder, destParentFolder) {
   setStatusBadge(true, `Merging ${sourceFolder.name}...`);
   try {
     const directMsgs = await getAllMessagesInFolder(sourceFolder);
-    let movedCount = directMsgs.length;
+    let movedCount = 0;
+    let failedCount = 0;
 
-    if (directMsgs.length > 0 && !RUNTIME.dryRunMode) {
-      await moveMessagesInChunks(directMsgs.map((m) => m.id), destParentFolder, "Merging");
+    if (directMsgs.length > 0) {
+      if (!RUNTIME.dryRunMode) {
+        const res = await moveMessagesInChunks(directMsgs.map((m) => m.id), destParentFolder, "Merging");
+        movedCount += res.movedCount;
+        failedCount += res.failedCount;
+      } else {
+        movedCount += directMsgs.length;
+      }
     }
 
     async function mergeChildren(srcParent, dstParent) {
@@ -788,19 +882,27 @@ async function mergeFolderIntoTarget(sourceFolder, destParentFolder) {
       for (const child of children) {
         if (isProtectedSpecialFolder(child)) continue;
         const childMsgs = await getAllMessagesInFolder(child);
-        movedCount += childMsgs.length;
-        if (RUNTIME.dryRunMode) continue;
+        if (RUNTIME.dryRunMode) {
+          movedCount += childMsgs.length;
+          continue;
+        }
 
-        const dstChild = await getOrCreateChildFolder(dstParent, child.name);
+        const dstChild = await getOrCreateChildFolder(dstParent, child.name, false, null);
         if (childMsgs.length > 0) {
-          await moveMessagesInChunks(childMsgs.map((m) => m.id), dstChild, "Merging");
+          const res = await moveMessagesInChunks(childMsgs.map((m) => m.id), dstChild, "Merging");
+          movedCount += res.movedCount;
+          failedCount += res.failedCount;
         }
         await mergeChildren(child, dstChild);
 
-        const remMsgs = await getAllMessagesInFolder(child);
-        const remSubs = await browser.folders.getSubFolders(child, false);
-        if (remMsgs.length === 0 && remSubs.length === 0) {
-          await browser.folders.delete(child);
+        try {
+          const remMsgs = await getAllMessagesInFolder(child);
+          const remSubs = await browser.folders.getSubFolders(child, false);
+          if (remMsgs.length === 0 && remSubs.length === 0) {
+            await browser.folders.delete(child);
+          }
+        } catch (err) {
+          await reportIssue("Warning", child.path, "Could not delete merged subfolder", err);
         }
       }
     }
@@ -808,10 +910,14 @@ async function mergeFolderIntoTarget(sourceFolder, destParentFolder) {
     await mergeChildren(sourceFolder, destParentFolder);
 
     if (!RUNTIME.dryRunMode) {
-      const finalMsgs = await getAllMessagesInFolder(sourceFolder);
-      const finalSubs = await browser.folders.getSubFolders(sourceFolder, false);
-      if (finalMsgs.length === 0 && finalSubs.length === 0) {
-        await browser.folders.delete(sourceFolder);
+      try {
+        const finalMsgs = await getAllMessagesInFolder(sourceFolder);
+        const finalSubs = await browser.folders.getSubFolders(sourceFolder, false);
+        if (finalMsgs.length === 0 && finalSubs.length === 0) {
+          await browser.folders.delete(sourceFolder);
+        }
+      } catch (err) {
+        await reportIssue("Warning", sourceFolder.path, "Could not delete source folder after merge", err);
       }
       await recordLearnedAlias(sourceFolder.name, destParentFolder.name);
     }
@@ -819,7 +925,9 @@ async function mergeFolderIntoTarget(sourceFolder, destParentFolder) {
     await appendActivityLog(
       RUNTIME.dryRunMode ? "Dry-Run Merge" : "Merge",
       `${sourceFolder.name} → ${destParentFolder.name}`,
-      `${RUNTIME.dryRunMode ? "Would consolidate" : "Consolidated"} ${movedCount} messages${RUNTIME.autoLearnOnMerge && !RUNTIME.dryRunMode ? " & learned alias" : ""}`
+      `${RUNTIME.dryRunMode ? "Would consolidate" : "Consolidated"} ${movedCount} messages` +
+      (failedCount > 0 ? ` (${failedCount} failed)` : "") +
+      `${RUNTIME.autoLearnOnMerge && !RUNTIME.dryRunMode ? " & learned alias" : ""}`
     );
   } finally {
     setStatusBadge(false);
@@ -1213,7 +1321,7 @@ async function getOrCreateChildFolder(parentFolder, targetName, isDryRun, create
 }
 
 // ============================================================================
-// Main Hierarchical Sort Pipeline + Complementary Filter Candidate Collector
+// Main Hierarchical Sort Pipeline
 // ============================================================================
 
 async function runHierarchicalSort(targetRootFolder, options = {}) {
@@ -1255,9 +1363,6 @@ async function runHierarchicalSort(targetRootFolder, options = {}) {
     const identityGraph = buildIdentityGraph(allMessages, existingFolderBySkel);
     setStatusBadge(true, `Sorting ${allMessages.length} emails...`);
 
-    // ========================================================================
-    // PASS 1A: Canonical Domain, Custom Alias & Relay Entity Grouping
-    // ========================================================================
     const newBrandSkels = new Map();
     const domainBuckets = new Map();
 
@@ -1317,13 +1422,11 @@ async function runHierarchicalSort(targetRootFolder, options = {}) {
       bucketObj.items.push({ msg, localPart: identity.localPart });
       if (identity.isAlias) bucketObj.isAlias = true;
 
-      // Record non-relay issuing domains for conflict-free complementary filter synthesis
       if (!isPlatformRelay(parsed.fullDomain)) {
         bucketObj.nonRelayDomains.add(parsed.fullDomain);
       }
     }
 
-    // Build non-move Complementary Filter candidates from domainBuckets
     const filterCandidates = [];
     for (const bucket of domainBuckets.values()) {
       if (bucket.nonRelayDomains.size === 0) continue;
@@ -1336,9 +1439,6 @@ async function runHierarchicalSort(targetRootFolder, options = {}) {
       });
     }
 
-    // ========================================================================
-    // PASS 1B: Local-Part / Relay Sender Sub-Clustering & Chunked Moves
-    // ========================================================================
     const movePlan = new Map();
     const foldersForSubjectPass = new Map();
     foldersForSubjectPass.set(targetRootFolder.path, targetRootFolder);
@@ -1409,12 +1509,13 @@ async function runHierarchicalSort(targetRootFolder, options = {}) {
     }
 
     let totalMovedCount = 0;
+    let totalFailedCount = 0;
 
     for (const { folder, msgs } of movePlan.values()) {
       if (msgs.length === 0) continue;
-      totalMovedCount += msgs.length;
 
       if (isDryRun) {
+        totalMovedCount += msgs.length;
         dryRunEntries.push({
           stage: "Pass 1 (Domain)",
           destPath: folder.path,
@@ -1423,16 +1524,15 @@ async function runHierarchicalSort(targetRootFolder, options = {}) {
           sampleSubjects: msgs.slice(0, 3).map((m) => m.subject || "(No Subject)")
         });
       } else if (!folder.isDryRunPlaceholder) {
+        const res = await moveMessagesInChunks(msgs.map((m) => m.id), folder, "Sorting");
+        totalMovedCount += res.movedCount;
+        totalFailedCount += res.failedCount;
         for (const m of msgs) {
           undoMoves.push({ id: m.id, fromPath: m.folder.path });
         }
-        await moveMessagesInChunks(msgs.map((m) => m.id), folder, "Sorting");
       }
     }
 
-    // ========================================================================
-    // PASS 2: Subject Phrase Sub-Clustering inside Active Leaf Folders
-    // ========================================================================
     if (RUNTIME.enableSubjectSplit) {
       for (const folder of foldersForSubjectPass.values()) {
         if (folder.isDryRunPlaceholder) continue;
@@ -1466,9 +1566,9 @@ async function runHierarchicalSort(targetRootFolder, options = {}) {
 
           const topicSubfolder = await getOrCreateChildFolder(folder, topic, isDryRun, createdPathsSet);
           foldersForSubjectPass.set(topicSubfolder.path, topicSubfolder);
-          totalMovedCount += remainingIds.length;
 
           if (isDryRun) {
+            totalMovedCount += remainingIds.length;
             dryRunEntries.push({
               stage: "Pass 2 (Subject)",
               destPath: topicSubfolder.path,
@@ -1477,20 +1577,19 @@ async function runHierarchicalSort(targetRootFolder, options = {}) {
               sampleSubjects: remainingIds.slice(0, 3).map((id) => msgById.get(id)?.subject || "(No Subject)")
             });
           } else if (!topicSubfolder.isDryRunPlaceholder) {
+            const res = await moveMessagesInChunks(remainingIds, topicSubfolder, "Sorting");
+            totalMovedCount += res.movedCount;
+            totalFailedCount += res.failedCount;
             for (const id of remainingIds) {
               const m = msgById.get(id);
               if (m) undoMoves.push({ id: m.id, fromPath: m.folder.path });
             }
-            await moveMessagesInChunks(remainingIds, topicSubfolder, "Sorting");
           }
           remainingIds.forEach((id) => movedInPass2.add(id));
         }
       }
     }
 
-    // ========================================================================
-    // PASS 3: Year-Based Splitting for High-Volume Folders
-    // ========================================================================
     if (RUNTIME.yearSplitThreshold > 0) {
       for (const folder of foldersForSubjectPass.values()) {
         if (folder.isDryRunPlaceholder || folder.path === targetRootFolder.path) continue;
@@ -1512,9 +1611,9 @@ async function runHierarchicalSort(targetRootFolder, options = {}) {
         if (byYear.size > 1) {
           for (const [yr, yrMsgs] of byYear.entries()) {
             const yrFolder = await getOrCreateChildFolder(folder, yr, isDryRun, createdPathsSet);
-            totalMovedCount += yrMsgs.length;
 
             if (isDryRun) {
+              totalMovedCount += yrMsgs.length;
               dryRunEntries.push({
                 stage: "Pass 3 (Year)",
                 destPath: yrFolder.path,
@@ -1523,17 +1622,18 @@ async function runHierarchicalSort(targetRootFolder, options = {}) {
                 sampleSubjects: yrMsgs.slice(0, 3).map((m) => m.subject || "(No Subject)")
               });
             } else if (!yrFolder.isDryRunPlaceholder) {
+              const res = await moveMessagesInChunks(yrMsgs.map((m) => m.id), yrFolder, "Year-splitting");
+              totalMovedCount += res.movedCount;
+              totalFailedCount += res.failedCount;
               for (const m of yrMsgs) {
                 undoMoves.push({ id: m.id, fromPath: m.folder.path });
               }
-              await moveMessagesInChunks(yrMsgs.map((m) => m.id), yrFolder, "Year-splitting");
             }
           }
         }
       }
     }
 
-    // Save latest filter candidates alongside Dry-Run or Live results
     await browser.storage.local.set({
       lastFilterCandidates: {
         timestamp: Date.now(),
@@ -1542,9 +1642,6 @@ async function runHierarchicalSort(targetRootFolder, options = {}) {
       }
     });
 
-    // ========================================================================
-    // Persist Dry-Run Preview OR Live Undo Journal + Activity Log
-    // ========================================================================
     if (isDryRun) {
       await browser.storage.local.set({
         lastDryRunPlan: {
@@ -1582,7 +1679,9 @@ async function runHierarchicalSort(targetRootFolder, options = {}) {
       await appendActivityLog(
         "Auto-Sort",
         targetRootFolder.path,
-        `Sorted ${totalMovedCount} messages (${skippedGuardCount} skipped by guards)`
+        `Sorted ${totalMovedCount} messages` +
+        (totalFailedCount > 0 ? ` (${totalFailedCount} failed)` : "") +
+        ` (${skippedGuardCount} skipped by guards)`
       );
     }
   } finally {
