@@ -25,7 +25,7 @@
       font-size: 14px;
     }
     .container {
-      max-width: 820px;
+      max-width: 860px;
       margin: 0 auto;
     }
     .header-row {
@@ -108,6 +108,16 @@
       color: var(--muted);
       font-size: 12px;
     }
+    .account-list {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 8px 16px;
+      margin-top: 8px;
+      padding: 10px 12px;
+      background: #f6f8fa;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+    }
     .toolbar {
       display: flex;
       flex-wrap: wrap;
@@ -159,13 +169,16 @@
 <body>
   <div class="container">
     <div class="header-row">
-      <h1>Auto Hierarchical Sorter — Settings</h1>
-      <button id="helpBtn">Open User Guide &amp; Help</button>
+      <h1>Auto Hierarchical Sorter — Settings (v3.0.0)</h1>
+      <div class="btn-group">
+        <button id="dashboardBtn">Preview &amp; Activity Log</button>
+        <button id="helpBtn">User Guide &amp; Help</button>
+      </div>
     </div>
-    <p class="subtitle">Configure clustering thresholds, automation behaviour, brand aliases, and protected folders. Changes take effect immediately on save.</p>
+    <p class="subtitle">Configure clustering thresholds, active-mail guards, year splitting, per-account auto-sort, and self-learning brand aliases.</p>
 
     <div class="card">
-      <h2>1. Clustering Thresholds</h2>
+      <h2>1. Clustering Thresholds &amp; Year Splitting</h2>
       <div class="grid-2">
         <div class="field">
           <label for="minDomainCount">Minimum Emails for Brand / Domain Folder</label>
@@ -187,11 +200,39 @@
           <input type="number" id="maxFolderDepth" min="1" max="10" />
           <small>Caps depth below the target root folder (default: 3: Brand → Sender → Subject).</small>
         </div>
+        <div class="field">
+          <label for="yearSplitThreshold">Split High-Volume Leaf Folders by Year (0 = Off)</label>
+          <input type="number" id="yearSplitThreshold" min="0" max="5000" />
+          <small>Creates 2024 / 2025 / 2026 subfolders when a leaf folder exceeds this count (e.g. 150).</small>
+        </div>
       </div>
     </div>
 
     <div class="card">
-      <h2>2. Behaviour &amp; Safety Toggles</h2>
+      <h2>2. Active Mail Guards ("Keep Important Mail Visible")</h2>
+      <div class="checkbox-row">
+        <input type="checkbox" id="skipUnread" />
+        <div>
+          <label for="skipUnread">Skip Unread Messages</label>
+          <small>Leaves unread emails in place until you read them, then files them automatically on the next run.</small>
+        </div>
+      </div>
+      <div class="checkbox-row">
+        <input type="checkbox" id="skipStarred" />
+        <div>
+          <label for="skipStarred">Skip Starred / Flagged Messages</label>
+          <small>Keeps starred messages pinned in their current folder until unstarred.</small>
+        </div>
+      </div>
+      <div class="field" style="max-width: 360px; margin-top: 6px;">
+        <label for="minAgeDays">Minimum Message Age in Days (0 = Sort Immediately)</label>
+        <input type="number" id="minAgeDays" min="0" max="3650" />
+        <small>Only sort emails older than N days (e.g. 7 or 14) so recent threads stay in your Inbox.</small>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>3. Behaviour, Learning &amp; Safety Toggles</h2>
       <div class="checkbox-row">
         <input type="checkbox" id="enableLocalPartSplit" />
         <div>
@@ -207,17 +248,17 @@
         </div>
       </div>
       <div class="checkbox-row">
-        <input type="checkbox" id="autoSortIncoming" />
+        <input type="checkbox" id="autoLearnOnMerge" />
         <div>
-          <label for="autoSortIncoming">Auto-Sort Incoming Mail Automatically</label>
-          <small>Runs hierarchical sorting automatically whenever new mail arrives in an account Inbox.</small>
+          <label for="autoLearnOnMerge">Self-Learning Remediation (Auto-Add Alias on Folder Merge)</label>
+          <small>Automatically records <code>source = Target</code> in Custom Brand Aliases whenever you merge a folder into another.</small>
         </div>
       </div>
       <div class="checkbox-row">
         <input type="checkbox" id="dryRunMode" />
         <div>
-          <label for="dryRunMode">Dry-Run / Preview Mode (No Changes Made)</label>
-          <small>Logs planned folder creations and message moves to the Add-on Debug Console without moving or deleting anything.</small>
+          <label for="dryRunMode">Dry-Run / Preview Mode (Opens Visual Preview Tab)</label>
+          <small>Stages planned folder creations and message moves into the Preview &amp; Activity Log tab without modifying your mailbox.</small>
         </div>
       </div>
       <div class="checkbox-row">
@@ -230,7 +271,21 @@
     </div>
 
     <div class="card">
-      <h2>3. Custom Brand Aliases &amp; Overrides</h2>
+      <h2>4. Per-Account Automatic Incoming Mail Sorting</h2>
+      <div class="checkbox-row">
+        <input type="checkbox" id="autoSortIncoming" />
+        <div>
+          <label for="autoSortIncoming">Enable Automatic Sorting When New Mail Arrives</label>
+          <small>Select which accounts should auto-sort incoming Inbox mail below (if none are checked, all accounts are eligible when enabled).</small>
+        </div>
+      </div>
+      <div class="account-list" id="accountCheckboxes">
+        <span style="color:#59636e;">Loading Thunderbird accounts...</span>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>5. Custom Brand Aliases &amp; Overrides</h2>
       <div class="field">
         <label for="customAliases">Explicit Alias Mappings (one per line: <code>pattern = Target Folder</code>)</label>
         <textarea id="customAliases" placeholder="om asnani = Outskill&#10;electricfix = Screwfix&#10;zohocalendar = Zoho"></textarea>
@@ -239,7 +294,7 @@
     </div>
 
     <div class="card">
-      <h2>4. Domains, Relays &amp; Protected Folders</h2>
+      <h2>6. Domains, Relays &amp; Protected Folders</h2>
       <div class="grid-2">
         <div class="field">
           <label for="relayDomains">Platform Relay Domains (comma or newline separated)</label>

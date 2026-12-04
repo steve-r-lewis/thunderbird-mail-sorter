@@ -1,5 +1,13 @@
 // ============================================================================
-// Auto Hierarchical Sorter, Account Unsort, Options & Built-in Help (v2.8.0)
+// Auto Hierarchical Sorter v3.0.0
+// Features:
+//   - Visual Dry-Run Preview & Staged Apply (dashboard.html)
+//   - Surgical Undo Last Sort (exact messageId -> originalFolderPath journal)
+//   - Active Mail Guards (Skip Unread, Skip Starred, Minimum Age in Days)
+//   - Self-Learning Remediation (auto-adds alias on Merge)
+//   - Per-Account Automatic Incoming Mail Sort
+//   - High-Volume Year Splitting (Pass 3)
+//   - Live Toolbar Status Badge & Popup (popup.html)
 // ============================================================================
 
 const DEFAULT_SETTINGS = {
@@ -7,9 +15,15 @@ const DEFAULT_SETTINGS = {
   minLocalPartCount: 2,
   minSubjectCount: 3,
   maxFolderDepth: 3,
+  yearSplitThreshold: 0,
+  skipUnread: false,
+  skipStarred: true,
+  minAgeDays: 0,
   enableLocalPartSplit: true,
   enableSubjectSplit: true,
+  autoLearnOnMerge: true,
   autoSortIncoming: false,
+  autoSortAccountIds: [],
   dryRunMode: false,
   showDestructiveMenus: true,
   customAliases: [
@@ -58,6 +72,19 @@ const STRIP_DOMAIN_TOKENS = /(direct|online|group|mail|email|hq|app|uk|global|ac
 
 let RUNTIME = buildRuntimeConfig(DEFAULT_SETTINGS);
 let markedSourceFolder = null;
+let isRunning = false;
+let progressText = "";
+
+function setStatusBadge(running, text = "") {
+  isRunning = running;
+  progressText = text;
+  if (running) {
+    browser.browserAction.setBadgeText({ text: "..." });
+    browser.browserAction.setBadgeBackgroundColor({ color: "#0969da" });
+  } else {
+    browser.browserAction.setBadgeText({ text: "" });
+  }
+}
 
 function parseTokenList(raw) {
   return new Set(
@@ -94,9 +121,15 @@ function buildRuntimeConfig(rawSettings) {
     minLocalPartCount: Math.max(1, Number(s.minLocalPartCount) || 2),
     minSubjectCount: Math.max(2, Number(s.minSubjectCount) || 3),
     maxFolderDepth: Math.max(1, Number(s.maxFolderDepth) || 3),
+    yearSplitThreshold: Math.max(0, Number(s.yearSplitThreshold) || 0),
+    skipUnread: Boolean(s.skipUnread),
+    skipStarred: Boolean(s.skipStarred),
+    minAgeDays: Math.max(0, Number(s.minAgeDays) || 0),
     enableLocalPartSplit: Boolean(s.enableLocalPartSplit),
     enableSubjectSplit: Boolean(s.enableSubjectSplit),
+    autoLearnOnMerge: Boolean(s.autoLearnOnMerge),
     autoSortIncoming: Boolean(s.autoSortIncoming),
+    autoSortAccountIds: new Set(Array.isArray(s.autoSortAccountIds) ? s.autoSortAccountIds : []),
     dryRunMode: Boolean(s.dryRunMode),
     showDestructiveMenus: Boolean(s.showDestructiveMenus),
     aliasRules: parseAliasRules(s.customAliases),
@@ -107,11 +140,23 @@ function buildRuntimeConfig(rawSettings) {
   };
 }
 
-async function openHelpTab() {
-  const url = browser.runtime.getURL("help.html");
-  const existingTabs = await browser.tabs.query({ url });
-  if (existingTabs && existingTabs.length > 0) {
-    await browser.tabs.update(existingTabs[0].id, { active: true });
+async function appendActivityLog(action, target, summary) {
+  const data = await browser.storage.local.get({ activityLog: [] });
+  const log = Array.isArray(data.activityLog) ? data.activityLog : [];
+  log.unshift({
+    timestamp: Date.now(),
+    action,
+    target,
+    summary
+  });
+  await browser.storage.local.set({ activityLog: log.slice(0, 50) });
+}
+
+async function openExtensionTab(pageName) {
+  const url = browser.runtime.getURL(pageName);
+  const existing = await browser.tabs.query({ url });
+  if (existing && existing.length > 0) {
+    await browser.tabs.update(existing[0].id, { active: true });
     return;
   }
   await browser.tabs.create({ url });
@@ -124,7 +169,7 @@ async function reloadSettingsAndMenus() {
 }
 
 // ============================================================================
-// Context Menus (Dynamically Reflects showDestructiveMenus Option + Help)
+// Context Menus & Runtime Message Bus
 // ============================================================================
 
 async function rebuildContextMenus() {
@@ -176,6 +221,12 @@ async function rebuildContextMenus() {
   });
 
   browser.menus.create({
+    id: "open-dashboard",
+    title: "Preview & Activity Log...",
+    contexts: ["folder_pane"]
+  });
+
+  browser.menus.create({
     id: "open-options",
     title: "Auto Sorter Settings...",
     contexts: ["folder_pane"]
@@ -196,10 +247,46 @@ browser.storage.onChanged.addListener((changes, areaName) => {
 
 reloadSettingsAndMenus();
 
-// Optional: Live incoming mail auto-sort when enabled in Options
+browser.runtime.onMessage.addListener(async (msg) => {
+  if (msg.type === "GET_STATUS") {
+    const data = await browser.storage.local.get({ activityLog: [], lastUndoJournal: null });
+    return {
+      isRunning,
+      progressText,
+      dryRunMode: RUNTIME.dryRunMode,
+      lastActivity: (data.activityLog && data.activityLog[0]) || null,
+      undoCount: data.lastUndoJournal?.moves?.length || 0
+    };
+  }
+  if (msg.type === "OPEN_DASHBOARD") {
+    await openExtensionTab("dashboard.html");
+    return { ok: true };
+  }
+  if (msg.type === "OPEN_HELP") {
+    await openExtensionTab("help.html");
+    return { ok: true };
+  }
+  if (msg.type === "UNDO_LAST_SORT") {
+    await executeUndoLastSort();
+    return { ok: true };
+  }
+  if (msg.type === "APPLY_STAGED_PREVIEW") {
+    const data = await browser.storage.local.get({ lastDryRunPlan: null });
+    if (data.lastDryRunPlan?.rootFolder) {
+      await runHierarchicalSort(data.lastDryRunPlan.rootFolder, { forceLive: true });
+      await browser.storage.local.set({ lastDryRunPlan: null });
+    }
+    return { ok: true };
+  }
+});
+
+// Live incoming mail auto-sort (respects per-account selection)
 browser.messages.onNewMailReceived.addListener(async (folder) => {
-  if (!RUNTIME.autoSortIncoming) return;
+  if (!RUNTIME.autoSortIncoming || isRunning) return;
   if (folder.type !== "inbox") return;
+  if (RUNTIME.autoSortAccountIds.size > 0 && !RUNTIME.autoSortAccountIds.has(folder.accountId)) {
+    return;
+  }
   console.log(`[AutoSorter] New mail received in "${folder.path}" — running incremental sort...`);
   try {
     await runHierarchicalSort(folder);
@@ -213,9 +300,12 @@ browser.menus.onClicked.addListener(async (info) => {
     await browser.runtime.openOptionsPage();
     return;
   }
-
+  if (info.menuItemId === "open-dashboard") {
+    await openExtensionTab("dashboard.html");
+    return;
+  }
   if (info.menuItemId === "open-help") {
-    await openHelpTab();
+    await openExtensionTab("help.html");
     return;
   }
 
@@ -233,25 +323,21 @@ browser.menus.onClicked.addListener(async (info) => {
         console.warn("[AutoSorter] Cannot sort a protected special folder.");
         return;
       }
-
-      console.log(`[AutoSorter] Starting hierarchical sort on "${targetRoot.name}" (${targetRoot.path})${RUNTIME.dryRunMode ? " [DRY RUN]" : ""}...`);
       await runHierarchicalSort(targetRoot);
-      console.log(`[AutoSorter] Completed sort on "${targetRoot.name}".`);
     } catch (err) {
       console.error("[AutoSorter] Error during sort:", err);
+      setStatusBadge(false);
     }
   } else if (info.menuItemId === "unsort-to-inbox") {
     try {
       if (selectedAccount) {
-        console.log(`[AutoSorter] Starting account-wide unsort for "${selectedAccount.name}"${RUNTIME.dryRunMode ? " [DRY RUN]" : ""}...`);
         await unsortAccountToInbox(selectedAccount.id);
       } else if (selectedFolder) {
-        console.log(`[AutoSorter] Starting folder unsort on "${selectedFolder.name}" (${selectedFolder.path})${RUNTIME.dryRunMode ? " [DRY RUN]" : ""}...`);
         await unsortSubtreeToInbox(selectedFolder);
       }
-      console.log("[AutoSorter] Unsort complete.");
     } catch (err) {
       console.error("[AutoSorter] Error during unsort:", err);
+      setStatusBadge(false);
     }
   } else if (info.menuItemId === "merge-mark-source" && selectedFolder) {
     if (isProtectedSpecialFolder(selectedFolder) || selectedFolder.type === "inbox") {
@@ -263,12 +349,8 @@ browser.menus.onClicked.addListener(async (info) => {
       title: `Remediation: Merge "${selectedFolder.name}" Here & Delete Empty`,
       enabled: true
     });
-    console.log(`[AutoSorter] Marked "${selectedFolder.path}" for merge. Right-click destination folder next.`);
   } else if (info.menuItemId === "merge-into-target" && markedSourceFolder && selectedFolder) {
-    if (markedSourceFolder.path === selectedFolder.path) {
-      console.warn("[AutoSorter] Source and destination folders are identical.");
-      return;
-    }
+    if (markedSourceFolder.path === selectedFolder.path) return;
     try {
       await mergeFolderIntoTarget(markedSourceFolder, selectedFolder);
       markedSourceFolder = null;
@@ -278,12 +360,78 @@ browser.menus.onClicked.addListener(async (info) => {
       });
     } catch (err) {
       console.error("[AutoSorter] Merge remediation failed:", err);
+      setStatusBadge(false);
     }
   }
 });
 
 // ============================================================================
-// Protection & Depth Helpers
+// Surgical Undo Last Sort (Exact Message -> Original Folder Restoration)
+// ============================================================================
+
+async function findFolderByPath(accountId, targetPath) {
+  const account = await browser.accounts.get(accountId, true);
+  if (!account || !account.folders) return null;
+
+  function search(list) {
+    for (const f of list) {
+      if (f.path === targetPath) return f;
+      if (f.subFolders && f.subFolders.length > 0) {
+        const found = search(f.subFolders);
+        if (found) return found;
+      }
+    }
+    return null;
+  }
+  return search(account.folders);
+}
+
+async function executeUndoLastSort() {
+  const data = await browser.storage.local.get({ lastUndoJournal: null });
+  const journal = data.lastUndoJournal;
+  if (!journal || !Array.isArray(journal.moves) || journal.moves.length === 0) {
+    return;
+  }
+
+  setStatusBadge(true, "Undoing last sort...");
+  try {
+    // Group message IDs by their original folder path
+    const byOrigin = new Map();
+    for (const item of journal.moves) {
+      if (!byOrigin.has(item.fromPath)) byOrigin.set(item.fromPath, []);
+      byOrigin.get(item.fromPath).push(item.id);
+    }
+
+    let restoredCount = 0;
+    for (const [originPath, ids] of byOrigin.entries()) {
+      const originFolder = await findFolderByPath(journal.accountId, originPath);
+      if (originFolder) {
+        await browser.messages.move(ids, originFolder);
+        restoredCount += ids.length;
+      }
+    }
+
+    // Delete newly created folders from that run if they are now empty
+    const createdPaths = (journal.createdPaths || []).sort((a, b) => b.length - a.length);
+    for (const p of createdPaths) {
+      const folderObj = await findFolderByPath(journal.accountId, p);
+      if (!folderObj || isProtectedSpecialFolder(folderObj) || folderObj.type === "inbox") continue;
+      const remMsgs = await getAllMessagesInFolder(folderObj);
+      const remSubs = await browser.folders.getSubFolders(folderObj, false);
+      if (remMsgs.length === 0 && remSubs.length === 0) {
+        await browser.folders.delete(folderObj);
+      }
+    }
+
+    await browser.storage.local.set({ lastUndoJournal: null });
+    await appendActivityLog("Undo", journal.rootPath, `Restored ${restoredCount} messages to original folders`);
+  } finally {
+    setStatusBadge(false);
+  }
+}
+
+// ============================================================================
+// Protection, Active Mail Guards & Depth Helpers
 // ============================================================================
 
 function isProtectedSpecialFolder(folder) {
@@ -302,6 +450,17 @@ function getRelativeDepth(rootFolder, folder) {
   if (!folder.path.startsWith(rootFolder.path + "/")) return 0;
   const rel = folder.path.slice(rootFolder.path.length + 1);
   return rel.split("/").filter(Boolean).length;
+}
+
+function passesActiveMailGuards(msg) {
+  if (RUNTIME.skipUnread && msg.read === false) return false;
+  if (RUNTIME.skipStarred && msg.flagged === true) return false;
+  if (RUNTIME.minAgeDays > 0 && msg.date) {
+    const ageMs = Date.now() - new Date(msg.date).getTime();
+    const minAgeMs = RUNTIME.minAgeDays * 24 * 60 * 60 * 1000;
+    if (ageMs < minAgeMs) return false;
+  }
+  return true;
 }
 
 // ============================================================================
@@ -335,9 +494,7 @@ async function collectSafeAccountFolders(accountId) {
   function walk(list, parentProtected) {
     for (const f of list) {
       const isProtected = parentProtected || isProtectedSpecialFolder(f);
-      if (!isProtected) {
-        safeFolders.push(f);
-      }
+      if (!isProtected) safeFolders.push(f);
       if (f.subFolders && f.subFolders.length > 0) {
         walk(f.subFolders, isProtected);
       }
@@ -357,9 +514,7 @@ async function collectSafeSubtree(rootFolder) {
   function walk(list, parentProtected) {
     for (const f of list) {
       const isProtected = parentProtected || isProtectedSpecialFolder(f);
-      if (!isProtected) {
-        folders.push(f);
-      }
+      if (!isProtected) folders.push(f);
       if (f.subFolders && f.subFolders.length > 0) {
         walk(f.subFolders, isProtected);
       }
@@ -372,119 +527,140 @@ async function collectSafeSubtree(rootFolder) {
 
 async function unsortAccountToInbox(accountId) {
   const inboxFolder = await findAccountInbox(accountId);
-  if (!inboxFolder) {
-    console.error(`[AutoSorter] Could not locate Inbox for accountId "${accountId}".`);
-    return;
-  }
+  if (!inboxFolder) return;
   const allSafeFolders = await collectSafeAccountFolders(accountId);
   await executeUnsortToInbox(allSafeFolders, inboxFolder);
 }
 
 async function unsortSubtreeToInbox(targetFolder) {
-  if (isProtectedSpecialFolder(targetFolder)) {
-    console.warn(`[AutoSorter] "${targetFolder.name}" is a protected folder and will not be touched.`);
-    return;
-  }
+  if (isProtectedSpecialFolder(targetFolder)) return;
   const inboxFolder = await findAccountInbox(targetFolder.accountId);
-  if (!inboxFolder) {
-    console.error(`[AutoSorter] Could not locate Inbox for accountId "${targetFolder.accountId}".`);
-    return;
-  }
+  if (!inboxFolder) return;
   const allSafeFolders = await collectSafeSubtree(targetFolder);
   await executeUnsortToInbox(allSafeFolders, inboxFolder);
 }
 
 async function executeUnsortToInbox(candidateFolders, inboxFolder) {
-  const deepestFirst = candidateFolders
-    .filter((f) => f.path !== inboxFolder.path && f.type !== "inbox" && !isProtectedSpecialFolder(f))
-    .sort((a, b) => b.path.length - a.path.length);
+  setStatusBadge(true, "Unsorting to Inbox...");
+  try {
+    const deepestFirst = candidateFolders
+      .filter((f) => f.path !== inboxFolder.path && f.type !== "inbox" && !isProtectedSpecialFolder(f))
+      .sort((a, b) => b.path.length - a.path.length);
 
-  let totalMoved = 0;
+    let totalMoved = 0;
+    let deletedFolders = 0;
 
-  for (const folder of deepestFirst) {
-    const msgs = await getAllMessagesInFolder(folder);
-    if (msgs.length > 0) {
-      const ids = msgs.map((m) => m.id);
-      console.log(`[AutoSorter] ${RUNTIME.dryRunMode ? "[DRY RUN] Would move" : "Unsort: Moving"} ${ids.length} messages from ${folder.path} -> ${inboxFolder.path}`);
-      if (!RUNTIME.dryRunMode) {
-        await browser.messages.move(ids, inboxFolder);
+    for (const folder of deepestFirst) {
+      const msgs = await getAllMessagesInFolder(folder);
+      if (msgs.length > 0) {
+        const ids = msgs.map((m) => m.id);
+        if (!RUNTIME.dryRunMode) {
+          await browser.messages.move(ids, inboxFolder);
+        }
+        totalMoved += ids.length;
       }
-      totalMoved += ids.length;
     }
-  }
 
-  console.log(`[AutoSorter] Unsort ${RUNTIME.dryRunMode ? "would move" : "moved"} ${totalMoved} total messages into "${inboxFolder.path}".`);
-
-  for (const folder of deepestFirst) {
-    if (folder.path === inboxFolder.path || folder.type === "inbox" || isProtectedSpecialFolder(folder)) {
-      continue;
-    }
-    if (RUNTIME.dryRunMode) {
-      console.log(`[AutoSorter] [DRY RUN] Would delete empty folder ${folder.path}`);
-      continue;
-    }
-    try {
-      const remainingMsgs = await getAllMessagesInFolder(folder);
-      const remainingSubs = await browser.folders.getSubFolders(folder, false);
-      if (remainingMsgs.length === 0 && remainingSubs.length === 0) {
-        console.log(`[AutoSorter] Unsort: Deleting empty folder ${folder.path}`);
-        await browser.folders.delete(folder);
+    for (const folder of deepestFirst) {
+      if (folder.path === inboxFolder.path || folder.type === "inbox" || isProtectedSpecialFolder(folder)) {
+        continue;
       }
-    } catch (err) {
-      console.warn(`[AutoSorter] Could not delete folder ${folder.path}:`, err);
+      if (RUNTIME.dryRunMode) {
+        deletedFolders++;
+        continue;
+      }
+      try {
+        const remainingMsgs = await getAllMessagesInFolder(folder);
+        const remainingSubs = await browser.folders.getSubFolders(folder, false);
+        if (remainingMsgs.length === 0 && remainingSubs.length === 0) {
+          await browser.folders.delete(folder);
+          deletedFolders++;
+        }
+      } catch (err) {
+        console.warn(`[AutoSorter] Could not delete folder ${folder.path}:`, err);
+      }
     }
+
+    await appendActivityLog(
+      RUNTIME.dryRunMode ? "Dry-Run Unsort" : "Unsort",
+      inboxFolder.path,
+      `${RUNTIME.dryRunMode ? "Would move" : "Moved"} ${totalMoved} messages to Inbox, ${RUNTIME.dryRunMode ? "would delete" : "deleted"} ${deletedFolders} empty folders`
+    );
+  } finally {
+    setStatusBadge(false);
   }
 }
 
 // ============================================================================
-// Fine-Grained Folder Merge Remediation
+// Fine-Grained Folder Merge Remediation (With Self-Learning Alias Persistence)
 // ============================================================================
 
+async function recordLearnedAlias(sourceName, targetName) {
+  if (!RUNTIME.autoLearnOnMerge) return;
+  const pattern = sourceName.trim().toLowerCase();
+  if (!pattern || pattern === targetName.trim().toLowerCase()) return;
+
+  const alreadyExists = RUNTIME.aliasRules.some((r) => r.pattern === pattern);
+  if (alreadyExists) return;
+
+  const stored = await browser.storage.local.get({ customAliases: DEFAULT_SETTINGS.customAliases });
+  const updated = `${stored.customAliases}\n${pattern} = ${targetName}`.trim();
+  await browser.storage.local.set({ customAliases: updated });
+  console.log(`[AutoSorter] Self-learned alias: "${pattern} = ${targetName}"`);
+}
+
 async function mergeFolderIntoTarget(sourceFolder, destParentFolder) {
-  if (isProtectedSpecialFolder(sourceFolder) || sourceFolder.type === "inbox") {
-    console.warn("[AutoSorter] Cannot merge Inbox or a protected special folder.");
-    return;
-  }
+  if (isProtectedSpecialFolder(sourceFolder) || sourceFolder.type === "inbox") return;
 
-  console.log(`[AutoSorter] ${RUNTIME.dryRunMode ? "[DRY RUN] Would merge" : "Merging"} "${sourceFolder.path}" -> "${destParentFolder.path}"...`);
+  setStatusBadge(true, `Merging ${sourceFolder.name}...`);
+  try {
+    const directMsgs = await getAllMessagesInFolder(sourceFolder);
+    let movedCount = directMsgs.length;
 
-  const directMsgs = await getAllMessagesInFolder(sourceFolder);
-  if (directMsgs.length > 0 && !RUNTIME.dryRunMode) {
-    await browser.messages.move(directMsgs.map((m) => m.id), destParentFolder);
-  }
+    if (directMsgs.length > 0 && !RUNTIME.dryRunMode) {
+      await browser.messages.move(directMsgs.map((m) => m.id), destParentFolder);
+    }
 
-  async function mergeChildren(srcParent, dstParent) {
-    const children = await browser.folders.getSubFolders(srcParent, false);
-    for (const child of children) {
-      if (isProtectedSpecialFolder(child)) continue;
-      if (RUNTIME.dryRunMode) {
-        console.log(`[AutoSorter] [DRY RUN] Would merge subfolder "${child.path}" -> "${dstParent.path}/${child.name}"`);
-        continue;
-      }
-      const dstChild = await getOrCreateChildFolder(dstParent, child.name);
-      const childMsgs = await getAllMessagesInFolder(child);
-      if (childMsgs.length > 0) {
-        await browser.messages.move(childMsgs.map((m) => m.id), dstChild);
-      }
-      await mergeChildren(child, dstChild);
+    async function mergeChildren(srcParent, dstParent) {
+      const children = await browser.folders.getSubFolders(srcParent, false);
+      for (const child of children) {
+        if (isProtectedSpecialFolder(child)) continue;
+        const childMsgs = await getAllMessagesInFolder(child);
+        movedCount += childMsgs.length;
+        if (RUNTIME.dryRunMode) continue;
 
-      const remMsgs = await getAllMessagesInFolder(child);
-      const remSubs = await browser.folders.getSubFolders(child, false);
-      if (remMsgs.length === 0 && remSubs.length === 0) {
-        await browser.folders.delete(child);
+        const dstChild = await getOrCreateChildFolder(dstParent, child.name);
+        if (childMsgs.length > 0) {
+          await browser.messages.move(childMsgs.map((m) => m.id), dstChild);
+        }
+        await mergeChildren(child, dstChild);
+
+        const remMsgs = await getAllMessagesInFolder(child);
+        const remSubs = await browser.folders.getSubFolders(child, false);
+        if (remMsgs.length === 0 && remSubs.length === 0) {
+          await browser.folders.delete(child);
+        }
       }
     }
-  }
 
-  await mergeChildren(sourceFolder, destParentFolder);
+    await mergeChildren(sourceFolder, destParentFolder);
 
-  if (!RUNTIME.dryRunMode) {
-    const finalMsgs = await getAllMessagesInFolder(sourceFolder);
-    const finalSubs = await browser.folders.getSubFolders(sourceFolder, false);
-    if (finalMsgs.length === 0 && finalSubs.length === 0) {
-      await browser.folders.delete(sourceFolder);
-      console.log(`[AutoSorter] Successfully merged and removed "${sourceFolder.name}".`);
+    if (!RUNTIME.dryRunMode) {
+      const finalMsgs = await getAllMessagesInFolder(sourceFolder);
+      const finalSubs = await browser.folders.getSubFolders(sourceFolder, false);
+      if (finalMsgs.length === 0 && finalSubs.length === 0) {
+        await browser.folders.delete(sourceFolder);
+      }
+      await recordLearnedAlias(sourceFolder.name, destParentFolder.name);
     }
+
+    await appendActivityLog(
+      RUNTIME.dryRunMode ? "Dry-Run Merge" : "Merge",
+      `${sourceFolder.name} → ${destParentFolder.name}`,
+      `${RUNTIME.dryRunMode ? "Would consolidate" : "Consolidated"} ${movedCount} messages${RUNTIME.autoLearnOnMerge && !RUNTIME.dryRunMode ? " & learned alias" : ""}`
+    );
+  } finally {
+    setStatusBadge(false);
   }
 }
 
@@ -813,17 +989,22 @@ async function getAllMessagesInFolder(folder) {
   return messages;
 }
 
-async function getOrCreateChildFolder(parentFolder, targetName) {
-  const children = await browser.folders.getSubFolders(parentFolder, false);
-  const existing = children.find(
-    (f) => f.name.toLowerCase() === targetName.toLowerCase()
-  );
-  if (existing) return existing;
-  if (RUNTIME.dryRunMode) {
-    console.log(`[AutoSorter] [DRY RUN] Would create folder "${parentFolder.path}/${targetName}"`);
+async function getOrCreateChildFolder(parentFolder, targetName, isDryRun, createdPathsSet) {
+  if (!parentFolder.isDryRunPlaceholder) {
+    const children = await browser.folders.getSubFolders(parentFolder, false);
+    const existing = children.find(
+      (f) => f.name.toLowerCase() === targetName.toLowerCase()
+    );
+    if (existing) return existing;
+  }
+
+  const newPath = `${parentFolder.path}/${targetName}`;
+  if (createdPathsSet) createdPathsSet.add(newPath);
+
+  if (isDryRun) {
     return {
       name: targetName,
-      path: `${parentFolder.path}/${targetName}`,
+      path: newPath,
       accountId: parentFolder.accountId,
       isDryRunPlaceholder: true
     };
@@ -832,216 +1013,344 @@ async function getOrCreateChildFolder(parentFolder, targetName) {
 }
 
 // ============================================================================
-// Main Hierarchical Sort Pipeline
+// Main Hierarchical Sort Pipeline (Pass 1A/1B + Pass 2 Subject + Pass 3 Year)
 // ============================================================================
 
-async function runHierarchicalSort(targetRootFolder) {
-  const subtreeFolders = await collectSafeSubtree(targetRootFolder);
-  const existingFolderBySkel = new Map();
+async function runHierarchicalSort(targetRootFolder, options = {}) {
+  const isDryRun = options.forceLive ? false : RUNTIME.dryRunMode;
+  setStatusBadge(true, `Scanning ${targetRootFolder.name}...`);
 
-  for (const f of subtreeFolders) {
-    if (f.path === targetRootFolder.path) continue;
-    const skel = getDomainSkeleton(f.name);
-    if (skel && !existingFolderBySkel.has(skel)) {
-      existingFolderBySkel.set(skel, f);
-    }
-  }
+  const undoMoves = [];
+  const createdPathsSet = new Set();
+  const dryRunEntries = [];
 
-  const allMessages = [];
-  for (const folder of subtreeFolders) {
-    const msgs = await getAllMessagesInFolder(folder);
-    allMessages.push(...msgs);
-  }
+  try {
+    const subtreeFolders = await collectSafeSubtree(targetRootFolder);
+    const existingFolderBySkel = new Map();
 
-  const identityGraph = buildIdentityGraph(allMessages, existingFolderBySkel);
-
-  console.log(
-    `[AutoSorter] Indexed ${subtreeFolders.length} folders, ${allMessages.length} messages, ` +
-    `${identityGraph.displayToBrand.size} sender links, and ${identityGraph.subjectPhraseToBrand.size} subject-brand bridges.`
-  );
-
-  // ==========================================================================
-  // PASS 1A: Canonical Domain, Custom Alias & Relay Entity Grouping
-  // ==========================================================================
-  const newBrandSkels = new Map();
-  const domainBuckets = new Map();
-
-  for (const msg of allMessages) {
-    const parsed = parseAuthorAddress(msg.author || "");
-    if (!parsed) continue;
-
-    const identity = resolveMessageIdentity(msg, parsed, existingFolderBySkel, identityGraph);
-    const skel = getDomainSkeleton(identity.brand);
-    if (!skel) continue;
-
-    let bucketKey = null;
-    let existingFolder = null;
-    let resolvedName = identity.brand;
-
-    for (const [exSkel, folderObj] of existingFolderBySkel.entries()) {
-      if (areRelatedBrands(skel, exSkel)) {
-        bucketKey = `existing:${folderObj.path}`;
-        existingFolder = folderObj;
-        resolvedName = folderObj.name;
-        break;
+    for (const f of subtreeFolders) {
+      if (f.path === targetRootFolder.path) continue;
+      const skel = getDomainSkeleton(f.name);
+      if (skel && !existingFolderBySkel.has(skel)) {
+        existingFolderBySkel.set(skel, f);
       }
     }
 
-    if (!bucketKey) {
-      for (const [newSkel, canonName] of newBrandSkels.entries()) {
-        if (areRelatedBrands(skel, newSkel)) {
-          bucketKey = `new:${canonName.toLowerCase()}`;
-          resolvedName = canonName;
-          if (identity.brand.length < canonName.length) {
-            newBrandSkels.set(newSkel, identity.brand);
-            resolvedName = identity.brand;
-          }
+    const rawMessages = [];
+    for (const folder of subtreeFolders) {
+      const msgs = await getAllMessagesInFolder(folder);
+      rawMessages.push(...msgs);
+    }
+
+    // Apply Active Mail Guards (Skip Unread, Skip Starred, Minimum Age)
+    const allMessages = [];
+    let skippedGuardCount = 0;
+    for (const msg of rawMessages) {
+      if (passesActiveMailGuards(msg)) {
+        allMessages.push(msg);
+      } else {
+        skippedGuardCount++;
+      }
+    }
+
+    const identityGraph = buildIdentityGraph(allMessages, existingFolderBySkel);
+    setStatusBadge(true, `Sorting ${allMessages.length} emails...`);
+
+    // ========================================================================
+    // PASS 1A: Canonical Domain, Custom Alias & Relay Entity Grouping
+    // ========================================================================
+    const newBrandSkels = new Map();
+    const domainBuckets = new Map();
+
+    for (const msg of allMessages) {
+      const parsed = parseAuthorAddress(msg.author || "");
+      if (!parsed) continue;
+
+      const identity = resolveMessageIdentity(msg, parsed, existingFolderBySkel, identityGraph);
+      const skel = getDomainSkeleton(identity.brand);
+      if (!skel) continue;
+
+      let bucketKey = null;
+      let existingFolder = null;
+      let resolvedName = identity.brand;
+
+      for (const [exSkel, folderObj] of existingFolderBySkel.entries()) {
+        if (areRelatedBrands(skel, exSkel)) {
+          bucketKey = `existing:${folderObj.path}`;
+          existingFolder = folderObj;
+          resolvedName = folderObj.name;
           break;
         }
       }
-    }
 
-    if (!bucketKey) {
-      newBrandSkels.set(skel, identity.brand);
-      bucketKey = `new:${identity.brand.toLowerCase()}`;
-    }
-
-    if (!domainBuckets.has(bucketKey)) {
-      domainBuckets.set(bucketKey, { existingFolder, brandName: resolvedName, items: [] });
-    } else if (!existingFolder && resolvedName.length < domainBuckets.get(bucketKey).brandName.length) {
-      domainBuckets.get(bucketKey).brandName = resolvedName;
-    }
-    domainBuckets.get(bucketKey).items.push({ msg, localPart: identity.localPart });
-  }
-
-  // ==========================================================================
-  // PASS 1B: Local-Part / Relay Sender Sub-Clustering & Batched Move Execution
-  // ==========================================================================
-  const movePlan = new Map();
-  const foldersForSubjectPass = new Map();
-  foldersForSubjectPass.set(targetRootFolder.path, targetRootFolder);
-
-  function queueMove(destFolder, msg) {
-    if (msg.folder.path === destFolder.path || msg.folder.path.startsWith(destFolder.path + "/")) {
-      return;
-    }
-    if (!movePlan.has(destFolder.path)) {
-      movePlan.set(destFolder.path, { folder: destFolder, ids: [] });
-    }
-    movePlan.get(destFolder.path).ids.push(msg.id);
-  }
-
-  for (const bucket of domainBuckets.values()) {
-    if (!bucket.existingFolder && bucket.items.length < RUNTIME.minDomainCount) {
-      continue;
-    }
-
-    if (!bucket.existingFolder && RUNTIME.maxFolderDepth < 1) {
-      continue;
-    }
-
-    const domainFolder = bucket.existingFolder
-      || await getOrCreateChildFolder(targetRootFolder, bucket.brandName);
-
-    const domainDepth = getRelativeDepth(targetRootFolder, domainFolder);
-    foldersForSubjectPass.set(domainFolder.path, domainFolder);
-
-    if (!RUNTIME.enableLocalPartSplit || domainDepth >= RUNTIME.maxFolderDepth) {
-      for (const { msg } of bucket.items) {
-        queueMove(domainFolder, msg);
+      if (!bucketKey) {
+        for (const [newSkel, canonName] of newBrandSkels.entries()) {
+          if (areRelatedBrands(skel, newSkel)) {
+            bucketKey = `new:${canonName.toLowerCase()}`;
+            resolvedName = canonName;
+            if (identity.brand.length < canonName.length) {
+              newBrandSkels.set(newSkel, identity.brand);
+              resolvedName = identity.brand;
+            }
+            break;
+          }
+        }
       }
-      continue;
+
+      if (!bucketKey) {
+        newBrandSkels.set(skel, identity.brand);
+        bucketKey = `new:${identity.brand.toLowerCase()}`;
+      }
+
+      if (!domainBuckets.has(bucketKey)) {
+        domainBuckets.set(bucketKey, { existingFolder, brandName: resolvedName, items: [] });
+      } else if (!existingFolder && resolvedName.length < domainBuckets.get(bucketKey).brandName.length) {
+        domainBuckets.get(bucketKey).brandName = resolvedName;
+      }
+      domainBuckets.get(bucketKey).items.push({ msg, localPart: identity.localPart });
     }
 
-    const localGroups = new Map();
-    const ungroupedMsgs = [];
+    // ========================================================================
+    // PASS 1B: Local-Part / Relay Sender Sub-Clustering & Batched Moves
+    // ========================================================================
+    const movePlan = new Map(); // folderPath -> { folder, msgs: [] }
+    const foldersForSubjectPass = new Map();
+    foldersForSubjectPass.set(targetRootFolder.path, targetRootFolder);
 
-    for (const { msg, localPart } of bucket.items) {
-      if (!localPart) {
-        ungroupedMsgs.push(msg);
+    function queueMove(destFolder, msg) {
+      if (msg.folder.path === destFolder.path || msg.folder.path.startsWith(destFolder.path + "/")) {
+        return;
+      }
+      if (!movePlan.has(destFolder.path)) {
+        movePlan.set(destFolder.path, { folder: destFolder, msgs: [] });
+      }
+      movePlan.get(destFolder.path).msgs.push(msg);
+    }
+
+    for (const bucket of domainBuckets.values()) {
+      if (!bucket.existingFolder && bucket.items.length < RUNTIME.minDomainCount) {
         continue;
       }
-      if (!localGroups.has(localPart)) localGroups.set(localPart, []);
-      localGroups.get(localPart).push(msg);
-    }
+      if (!bucket.existingFolder && RUNTIME.maxFolderDepth < 1) {
+        continue;
+      }
 
-    const existingChildren = domainFolder.isDryRunPlaceholder
-      ? []
-      : await browser.folders.getSubFolders(domainFolder, false);
-    const hasMultipleLocals = localGroups.size > 1;
+      const domainFolder = bucket.existingFolder
+        || await getOrCreateChildFolder(targetRootFolder, bucket.brandName, isDryRun, createdPathsSet);
 
-    for (const [localName, localMsgs] of localGroups.entries()) {
-      const existingLocalFolder = existingChildren.find(
-        (f) => f.name.toLowerCase() === localName.toLowerCase()
-      );
+      const domainDepth = getRelativeDepth(targetRootFolder, domainFolder);
+      foldersForSubjectPass.set(domainFolder.path, domainFolder);
 
-      if (existingLocalFolder || (hasMultipleLocals && localMsgs.length >= RUNTIME.minLocalPartCount)) {
-        const localFolder = existingLocalFolder
-          || await getOrCreateChildFolder(domainFolder, localName);
+      if (!RUNTIME.enableLocalPartSplit || domainDepth >= RUNTIME.maxFolderDepth) {
+        for (const { msg } of bucket.items) queueMove(domainFolder, msg);
+        continue;
+      }
 
-        foldersForSubjectPass.set(localFolder.path, localFolder);
-        for (const msg of localMsgs) {
-          queueMove(localFolder, msg);
+      const localGroups = new Map();
+      const ungroupedMsgs = [];
+
+      for (const { msg, localPart } of bucket.items) {
+        if (!localPart) {
+          ungroupedMsgs.push(msg);
+          continue;
         }
-      } else {
-        ungroupedMsgs.push(...localMsgs);
+        if (!localGroups.has(localPart)) localGroups.set(localPart, []);
+        localGroups.get(localPart).push(msg);
+      }
+
+      const existingChildren = domainFolder.isDryRunPlaceholder
+        ? []
+        : await browser.folders.getSubFolders(domainFolder, false);
+      const hasMultipleLocals = localGroups.size > 1;
+
+      for (const [localName, localMsgs] of localGroups.entries()) {
+        const existingLocalFolder = existingChildren.find(
+          (f) => f.name.toLowerCase() === localName.toLowerCase()
+        );
+
+        if (existingLocalFolder || (hasMultipleLocals && localMsgs.length >= RUNTIME.minLocalPartCount)) {
+          const localFolder = existingLocalFolder
+            || await getOrCreateChildFolder(domainFolder, localName, isDryRun, createdPathsSet);
+
+          foldersForSubjectPass.set(localFolder.path, localFolder);
+          for (const msg of localMsgs) queueMove(localFolder, msg);
+        } else {
+          ungroupedMsgs.push(...localMsgs);
+        }
+      }
+
+      for (const msg of ungroupedMsgs) queueMove(domainFolder, msg);
+    }
+
+    let totalMovedCount = 0;
+
+    for (const { folder, msgs } of movePlan.values()) {
+      if (msgs.length === 0) continue;
+      totalMovedCount += msgs.length;
+
+      if (isDryRun) {
+        dryRunEntries.push({
+          stage: "Pass 1 (Domain)",
+          destPath: folder.path,
+          isNewFolder: Boolean(folder.isDryRunPlaceholder),
+          count: msgs.length,
+          sampleSubjects: msgs.slice(0, 3).map((m) => m.subject || "(No Subject)")
+        });
+      } else if (!folder.isDryRunPlaceholder) {
+        for (const m of msgs) {
+          undoMoves.push({ id: m.id, fromPath: m.folder.path });
+        }
+        await browser.messages.move(msgs.map((m) => m.id), folder);
       }
     }
 
-    for (const msg of ungroupedMsgs) {
-      queueMove(domainFolder, msg);
-    }
-  }
+    // ========================================================================
+    // PASS 2: Subject Phrase Sub-Clustering inside Active Leaf Folders
+    // ========================================================================
+    if (RUNTIME.enableSubjectSplit) {
+      for (const folder of foldersForSubjectPass.values()) {
+        if (folder.isDryRunPlaceholder) continue;
+        const currentDepth = getRelativeDepth(targetRootFolder, folder);
+        if (currentDepth >= RUNTIME.maxFolderDepth) continue;
 
-  for (const { folder, ids } of movePlan.values()) {
-    if (ids.length > 0) {
-      console.log(`[AutoSorter] ${RUNTIME.dryRunMode ? "[DRY RUN] Pass 1: Would move" : "Pass 1: Moving"} ${ids.length} messages -> ${folder.path}`);
-      if (!RUNTIME.dryRunMode && !folder.isDryRunPlaceholder) {
-        await browser.messages.move(ids, folder);
+        const folderMessages = (await getAllMessagesInFolder(folder)).filter(passesActiveMailGuards);
+        if (folderMessages.length < RUNTIME.minSubjectCount) continue;
+
+        const topicMap = new Map();
+        const msgById = new Map(folderMessages.map((m) => [m.id, m]));
+
+        for (const msg of folderMessages) {
+          const topics = extractCandidateTopics(msg.subject);
+          for (const topic of topics) {
+            if (topic.toLowerCase() === folder.name.toLowerCase()) continue;
+            if (!topicMap.has(topic)) topicMap.set(topic, []);
+            topicMap.get(topic).push(msg.id);
+          }
+        }
+
+        const sortedTopics = Array.from(topicMap.entries())
+          .filter(([, ids]) => ids.length >= RUNTIME.minSubjectCount)
+          .sort((a, b) => b[1].length - a[1].length || b[0].length - a[0].length);
+
+        const movedInPass2 = new Set();
+
+        for (const [topic, msgIds] of sortedTopics) {
+          const remainingIds = msgIds.filter((id) => !movedInPass2.has(id));
+          if (remainingIds.length < RUNTIME.minSubjectCount) continue;
+
+          const topicSubfolder = await getOrCreateChildFolder(folder, topic, isDryRun, createdPathsSet);
+          foldersForSubjectPass.set(topicSubfolder.path, topicSubfolder);
+          totalMovedCount += remainingIds.length;
+
+          if (isDryRun) {
+            dryRunEntries.push({
+              stage: "Pass 2 (Subject)",
+              destPath: topicSubfolder.path,
+              isNewFolder: Boolean(topicSubfolder.isDryRunPlaceholder),
+              count: remainingIds.length,
+              sampleSubjects: remainingIds.slice(0, 3).map((id) => msgById.get(id)?.subject || "(No Subject)")
+            });
+          } else if (!topicSubfolder.isDryRunPlaceholder) {
+            for (const id of remainingIds) {
+              const m = msgById.get(id);
+              if (m) undoMoves.push({ id: m.id, fromPath: m.folder.path });
+            }
+            await browser.messages.move(remainingIds, topicSubfolder);
+          }
+          remainingIds.forEach((id) => movedInPass2.add(id));
+        }
       }
     }
-  }
 
-  // ==========================================================================
-  // PASS 2: Subject Phrase Sub-Clustering inside Active Leaf Folders
-  // ==========================================================================
-  if (!RUNTIME.enableSubjectSplit) return;
+    // ========================================================================
+    // PASS 3: Year-Based Splitting for High-Volume Folders
+    // ========================================================================
+    if (RUNTIME.yearSplitThreshold > 0) {
+      for (const folder of foldersForSubjectPass.values()) {
+        if (folder.isDryRunPlaceholder || folder.path === targetRootFolder.path) continue;
+        const currentDepth = getRelativeDepth(targetRootFolder, folder);
+        if (currentDepth >= RUNTIME.maxFolderDepth) continue;
+        if (/^20\d{2}$/.test(folder.name)) continue;
 
-  for (const folder of foldersForSubjectPass.values()) {
-    if (folder.isDryRunPlaceholder) continue;
-    const currentDepth = getRelativeDepth(targetRootFolder, folder);
-    if (currentDepth >= RUNTIME.maxFolderDepth) continue;
+        const folderMessages = (await getAllMessagesInFolder(folder)).filter(passesActiveMailGuards);
+        if (folderMessages.length < RUNTIME.yearSplitThreshold) continue;
 
-    const folderMessages = await getAllMessagesInFolder(folder);
-    if (folderMessages.length < RUNTIME.minSubjectCount) continue;
+        const byYear = new Map();
+        for (const m of folderMessages) {
+          if (!m.date) continue;
+          const yr = String(new Date(m.date).getFullYear());
+          if (!byYear.has(yr)) byYear.set(yr, []);
+          byYear.get(yr).push(m);
+        }
 
-    const topicMap = new Map();
+        if (byYear.size > 1) {
+          for (const [yr, yrMsgs] of byYear.entries()) {
+            const yrFolder = await getOrCreateChildFolder(folder, yr, isDryRun, createdPathsSet);
+            totalMovedCount += yrMsgs.length;
 
-    for (const msg of folderMessages) {
-      const topics = extractCandidateTopics(msg.subject);
-      for (const topic of topics) {
-        if (topic.toLowerCase() === folder.name.toLowerCase()) continue;
-        if (!topicMap.has(topic)) topicMap.set(topic, []);
-        topicMap.get(topic).push(msg.id);
+            if (isDryRun) {
+              dryRunEntries.push({
+                stage: "Pass 3 (Year)",
+                destPath: yrFolder.path,
+                isNewFolder: Boolean(yrFolder.isDryRunPlaceholder),
+                count: yrMsgs.length,
+                sampleSubjects: yrMsgs.slice(0, 3).map((m) => m.subject || "(No Subject)")
+              });
+            } else if (!yrFolder.isDryRunPlaceholder) {
+              for (const m of yrMsgs) {
+                undoMoves.push({ id: m.id, fromPath: m.folder.path });
+              }
+              await browser.messages.move(yrMsgs.map((m) => m.id), yrFolder);
+            }
+          }
+        }
       }
     }
 
-    const sortedTopics = Array.from(topicMap.entries())
-      .filter(([, ids]) => ids.length >= RUNTIME.minSubjectCount)
-      .sort((a, b) => b[1].length - a[1].length || b[0].length - a[0].length);
-
-    const movedInPass2 = new Set();
-
-    for (const [topic, msgIds] of sortedTopics) {
-      const remainingIds = msgIds.filter((id) => !movedInPass2.has(id));
-      if (remainingIds.length < RUNTIME.minSubjectCount) continue;
-
-      const topicSubfolder = await getOrCreateChildFolder(folder, topic);
-      console.log(`[AutoSorter] ${RUNTIME.dryRunMode ? "[DRY RUN] Pass 2: Would move" : "Pass 2: Moving"} ${remainingIds.length} messages -> ${topicSubfolder.path}`);
-      if (!RUNTIME.dryRunMode && !topicSubfolder.isDryRunPlaceholder) {
-        await browser.messages.move(remainingIds, topicSubfolder);
+    // ========================================================================
+    // Persist Dry-Run Preview OR Live Undo Journal + Activity Log
+    // ========================================================================
+    if (isDryRun) {
+      await browser.storage.local.set({
+        lastDryRunPlan: {
+          timestamp: Date.now(),
+          rootPath: targetRootFolder.path,
+          rootFolder: {
+            accountId: targetRootFolder.accountId,
+            path: targetRootFolder.path,
+            name: targetRootFolder.name,
+            type: targetRootFolder.type
+          },
+          scannedCount: rawMessages.length,
+          skippedGuardCount,
+          entries: dryRunEntries
+        }
+      });
+      await appendActivityLog(
+        "Dry-Run",
+        targetRootFolder.path,
+        `Staged ${totalMovedCount} planned moves across ${dryRunEntries.length} groups (${skippedGuardCount} skipped by guards)`
+      );
+      await openExtensionTab("dashboard.html");
+    } else {
+      if (undoMoves.length > 0) {
+        await browser.storage.local.set({
+          lastUndoJournal: {
+            timestamp: Date.now(),
+            accountId: targetRootFolder.accountId,
+            rootPath: targetRootFolder.path,
+            moves: undoMoves,
+            createdPaths: Array.from(createdPathsSet)
+          }
+        });
       }
-      remainingIds.forEach((id) => movedInPass2.add(id));
+      await appendActivityLog(
+        "Auto-Sort",
+        targetRootFolder.path,
+        `Sorted ${totalMovedCount} messages (${skippedGuardCount} skipped by guards)`
+      );
     }
+  } finally {
+    setStatusBadge(false);
   }
 }
