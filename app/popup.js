@@ -1,3 +1,16 @@
+/**
+ * @fileoverview Toolbar popup controller (`popup.html`).
+ *
+ * Queries `background.js` via `browser.runtime.sendMessage({ type: "GET_STATUS" })`
+ * to display current scheduler/execution status, any active `lastIssue` alert banner,
+ * queued Inbox counts (during settle delay or quiet hours), and one-click triggers
+ * for Dashboard, Flush Pending Queue, Undo Last Sort, Settings, and Help.
+ */
+
+/**
+ * Fetches live runtime & storage status from `background.js` and updates popup controls.
+ * @returns {Promise<void>}
+ */
 async function refreshPopup() {
   const state = await browser.runtime.sendMessage({ type: "GET_STATUS" });
   const statusEl = document.getElementById("statusText");
@@ -10,6 +23,7 @@ async function refreshPopup() {
   const issueBanner = document.getElementById("issueBanner");
   const issueMessage = document.getElementById("issueMessage");
 
+  // Surface any unresolved Error or Warning recorded by background.js
   if (state.lastIssue) {
     issueBanner.style.display = "block";
     issueBanner.className = state.lastIssue.level === "Error" ? "alert-box" : "alert-box warn";
@@ -18,6 +32,7 @@ async function refreshPopup() {
     issueBanner.style.display = "none";
   }
 
+  // Primary status headline
   if (state.isRunning) {
     statusEl.textContent = `Running: ${state.progressText || "Processing..."}`;
   } else if (state.pendingCount > 0) {
@@ -26,6 +41,7 @@ async function refreshPopup() {
     statusEl.textContent = state.dryRunMode ? "Idle (Dry-Run Mode Active)" : "Idle — Ready";
   }
 
+  // Secondary schedule / quiet-hours subtext
   if (state.inQuietHours) {
     scheduleEl.textContent = `Quiet hours active (${state.quietHoursWindow}) — auto-sort deferred.`;
   } else if (state.pendingCount > 0 && state.nextRunAt) {
@@ -34,6 +50,7 @@ async function refreshPopup() {
     scheduleEl.textContent = "";
   }
 
+  // Show manual override button only when one or more Inboxes are queued
   if (state.pendingCount > 0 && !state.isRunning) {
     pendingBtn.style.display = "flex";
     pendingLabel.textContent = `Run ${state.pendingCount} Queued Inbox(es) Now`;

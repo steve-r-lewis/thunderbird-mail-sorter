@@ -1,12 +1,70 @@
-// ============================================================================
-// Auto Hierarchical Sorter v3.5.0
-// Additions in v3.5.0:
-//   - Optional Startup Catch-Up Sort (startupCatchUpSort): on extension/Thunderbird
-//     launch, queues the Inbox of eligible accounts through the standard settle
-//     delay & quiet-hours scheduler so mail downloaded at startup or left from a
-//     previous session is sorted cleanly without blocking launch
-// ============================================================================
+/**
+ * @fileoverview Background service script for Auto Hierarchical Sorter (v3.5.1).
+ *
+ * ============================================================================
+ * ARCHITECTURE & STORAGE SCHEMA OVERVIEW (FOR HUMAN & MACHINE DEVELOPERS)
+ * ============================================================================
+ *
+ * 1. Canonical Ownership Policy:
+ *    This add-on is the sole owner of folder creation and folder-to-folder message
+ *    moves. Complementary Thunderbird Message Filters exported via `dashboard.js`
+ *    are strictly non-move (`AddTag` / `Mark flagged`) so no competing rules fight
+ *    the multi-pass folder hierarchy.
+ *
+ * 2. Multi-Pass Sorting Pipeline (`runHierarchicalSort`):
+ *    - Step 0 (Taxonomy Indexing): Walks all non-protected folders beneath
+ *      `targetRootFolder` so pre-existing curated subfolders (e.g. `Screwfix/Electricfix`)
+ *      attract matching emails automatically.
+ *    - Step 1 (Identity Graph): Builds `displayToBrand` and `subjectPhraseToBrand`
+ *      from non-relay senders so third-party platform relays (`zoom.us`, `zohocalendar.com`)
+ *      resolve back to the true host organisation (e.g. `Om Asnani` -> `Outskill`).
+ *    - Pass 1A (Brand Grouping): Groups messages by Custom Brand Alias -> Identity Graph ->
+ *      fuzzy-matched domain skeleton (`areRelatedBrands`).
+ *    - Pass 1B (Sender / Local-Part Sub-Clustering): Splits multi-mailbox domains
+ *      (e.g. `me@` and `admin@`) into subfolders unless local-part is ignored or
+ *      machine-generated (`isMachineGeneratedLocalPart`).
+ *    - Pass 2 (Subject Topic Clustering): Extracts clean 1- and 2-word topic phrases
+ *      (`extractCandidateTopics`) inside leaf folders and groups recurring topics.
+ *    - Pass 3 (Optional Year Splitting): Subdivides leaf folders exceeding
+ *      `yearSplitThreshold` into `YYYY` subfolders.
+ *
+ * 3. `browser.storage.local` Persisted Keys:
+ *    - User settings keys: All keys defined in `DEFAULT_SETTINGS`.
+ *    - `activityLog`: `Array<{ timestamp: number, action: string, target: string, summary: string }>`
+ *      (capped at 75 most recent entries).
+ *    - `lastIssue`: `{ timestamp: number, level: "Error"|"Warning", target: string, summary: string } | null`
+ *    - `lastDryRunPlan`: `{
+ *        timestamp: number,
+ *        rootPath: string,
+ *        rootFolder: { accountId: string, path: string, name: string, type?: string },
+ *        scannedCount: number,
+ *        skippedGuardCount: number,
+ *        entries: Array<{ stage: string, destPath: string, isNewFolder: boolean, count: number, sampleSubjects: string[] }>
+ *      } | null`
+ *    - `lastFilterCandidates`: `{
+ *        timestamp: number,
+ *        rootPath: string,
+ *        items: Array<{ brand: string, domains: string[], count: number, isAlias: boolean, sampleSubjects: string[] }>
+ *      } | null`
+ *    - `lastUndoJournal`: `{
+ *        timestamp: number,
+ *        accountId: string,
+ *        rootPath: string,
+ *        moves: Array<{ id: number, fromPath: string }>,
+ *        createdPaths: string[]
+ *      } | null`
+ *
+ * 4. Runtime Message Bus (`browser.runtime.onMessage` from `popup.js` / `dashboard.js`):
+ *    - `GET_STATUS`           -> Returns live runner, queue, quiet-hours, undo, and issue state.
+ *    - `CLEAR_LAST_ISSUE`     -> Clears `lastIssue` alert banner.
+ *    - `FLUSH_PENDING_NOW`    -> Immediately processes `pendingInboxFolders`, bypassing quiet hours.
+ *    - `OPEN_DASHBOARD`       -> Focuses or opens `dashboard.html`.
+ *    - `OPEN_HELP`            -> Focuses or opens `help.html`.
+ *    - `UNDO_LAST_SORT`       -> Executes `executeUndoLastSort()`.
+ *    - `APPLY_STAGED_PREVIEW` -> Runs `runHierarchicalSort(plan.rootFolder, { forceLive: true })`.
+ */
 
+/** @type {Object} Default user settings persisted in `browser.storage.local`. */
 const DEFAULT_SETTINGS = {
   minDomainCount: 2,
   minLocalPartCount: 2,
@@ -61,39 +119,61 @@ const DEFAULT_SETTINGS = {
   ].join(", ")
 };
 
+/** Thunderbird `MailFolder.type` values that must never be sorted, unsorted, or deleted. */
 const BUILTIN_PROTECTED_TYPES = new Set([
   "drafts", "sent", "junk", "trash", "templates", "outbox", "archives"
 ]);
 
+/** Case-insensitive folder name fallback for POP3/IMAP providers lacking `folder.type`. */
 const BUILTIN_PROTECTED_NAMES = new Set([
   "drafts", "sent", "sent items", "sent mail", "spam", "junk", "junk e-mail",
   "deleted", "deleted items", "trash", "bin", "outbox", "templates", "archives"
 ]);
 
+/**
+ * Generic display names emitted by third-party relay services.
+ * Ignored during identity linking so a relay platform name is never mistaken
+ * for a human host or parent organisation.
+ */
 const GENERIC_RELAY_DISPLAY_NAMES = new Set([
   "zoom", "zoom video communications", "zoom webinars", "zoho calendar", "zohocalendar",
   "eventbrite", "calendly", "meetup", "patreon", "substack", "beehiiv", "mailchimp",
   "luma", "webcollect", "no reply", "noreply", "do not reply", "donotreply", "notifications"
 ]);
 
+/** Two-level country/entity TLDs where the registrable brand sits at `parts[length - 3]`. */
 const MULTI_PART_TLDS = new Set([
   "co.uk", "org.uk", "ac.uk", "gov.uk", "me.uk", "net.uk",
   "com.au", "net.au", "org.au", "co.nz", "co.za"
 ]);
 
+/** Corporate/service suffixes stripped when computing a canonical comparison skeleton. */
 const STRIP_DOMAIN_TOKENS = /(direct|online|group|mail|email|hq|app|uk|global|accounts|calendar)$/i;
 
+/** @type {ReturnType<typeof buildRuntimeConfig>} Active normalized runtime settings. */
 let RUNTIME = buildRuntimeConfig(DEFAULT_SETTINGS);
+/** @type {Object|null} Source folder marked for two-click remediation merge. */
 let markedSourceFolder = null;
+/** @type {boolean} Re-entrancy guard preventing concurrent sort/unsort/undo passes. */
 let isRunning = false;
+/** @type {string} Human-readable progress string displayed in `popup.html`. */
 let progressText = "";
+/** @type {boolean} Ensures `queueStartupCatchUpSort` executes at most once per session. */
 let startupCatchUpTriggered = false;
 
+/** @type {Map<string, Object>} Deduplicated map of `folder.path -> MailFolder` waiting to sort. */
 const pendingInboxFolders = new Map();
+/** @type {number|null} Active `setTimeout` ID for debounced settle / quiet-hours flush. */
 let settleTimerId = null;
+/** @type {number|null} Epoch ms timestamp when the queued flush is scheduled to run. */
 let nextRunAt = null;
+/** @type {string} Reason label shown in popup ("Settling (20s)", "Quiet hours (...)", etc.). */
 let pendingReason = "";
 
+/**
+ * Updates the toolbar `browserAction` badge to reflect active execution (`...`),
+ * queued Inboxes (`1`, `2`, ...), or idle state (`""`).
+ */
 function updateBadgeState() {
   if (isRunning) {
     browser.browserAction.setBadgeText({ text: "..." });
@@ -106,12 +186,24 @@ function updateBadgeState() {
   }
 }
 
+/**
+ * Sets the active execution flag and updates the toolbar badge & progress text.
+ * @param {boolean} running
+ * @param {string} [text=""]
+ */
 function setStatusBadge(running, text = "") {
   isRunning = running;
   progressText = text;
   updateBadgeState();
 }
 
+/**
+ * Prepends an entry to `activityLog` in `browser.storage.local` (retaining latest 75 entries).
+ * @param {string} action Category label (e.g. `"Auto-Sort"`, `"Dry-Run"`, `"Error"`, `"Warning"`).
+ * @param {string} target Folder path or account identifier.
+ * @param {string} summary Human-readable outcome summary.
+ * @returns {Promise<void>}
+ */
 async function appendActivityLog(action, target, summary) {
   const data = await browser.storage.local.get({ activityLog: [] });
   const log = Array.isArray(data.activityLog) ? data.activityLog : [];
@@ -124,6 +216,17 @@ async function appendActivityLog(action, target, summary) {
   await browser.storage.local.set({ activityLog: log.slice(0, 75) });
 }
 
+/**
+ * Centralised error & warning reporter.
+ * Writes to console, appends to `activityLog`, and sets `lastIssue` so `popup.html`
+ * and `dashboard.html` surface visible alert banners to the user.
+ *
+ * @param {"Error"|"Warning"} level
+ * @param {string} target
+ * @param {string} detail
+ * @param {unknown} [err=null]
+ * @returns {Promise<void>}
+ */
 async function reportIssue(level, target, detail, err = null) {
   const errMsg = err && err.message ? err.message : (err ? String(err) : "");
   const fullSummary = errMsg ? `${detail} (${errMsg})` : detail;
@@ -145,6 +248,16 @@ async function reportIssue(level, target, detail, err = null) {
   });
 }
 
+// ============================================================================
+// Settle Delay, Quiet Hours & Startup Catch-Up Scheduler
+// ============================================================================
+
+/**
+ * Parses an `"HH:MM"` 24-hour time string into minutes since midnight.
+ * @param {string} hhmm
+ * @param {number} fallbackMinutes
+ * @returns {number}
+ */
 function parseTimeToMinutes(hhmm, fallbackMinutes) {
   if (!hhmm || typeof hhmm !== "string") return fallbackMinutes;
   const parts = hhmm.split(":");
@@ -155,6 +268,14 @@ function parseTimeToMinutes(hhmm, fallbackMinutes) {
   return h * 60 + m;
 }
 
+/**
+ * Determines whether `now` falls inside the configured quiet-hours window.
+ * Supports both same-day windows (`startMin < endMin`, e.g. `09:00`–`17:30`)
+ * and overnight wrap-around windows (`startMin > endMin`, e.g. `22:00`–`07:00`).
+ *
+ * @param {Date} [now=new Date()]
+ * @returns {boolean}
+ */
 function isWithinQuietHours(now = new Date()) {
   if (!RUNTIME.quietHoursEnabled) return false;
   const startMin = parseTimeToMinutes(RUNTIME.quietHoursStart, 9 * 60);
@@ -168,6 +289,13 @@ function isWithinQuietHours(now = new Date()) {
   return curMin >= startMin || curMin < endMin;
 }
 
+/**
+ * Calculates milliseconds remaining until the end of the active quiet-hours window
+ * (plus a 5-second buffer past the boundary minute).
+ *
+ * @param {Date} [now=new Date()]
+ * @returns {number}
+ */
 function msUntilQuietHoursEnd(now = new Date()) {
   const endMin = parseTimeToMinutes(RUNTIME.quietHoursEnd, 17 * 60 + 30);
   const endTarget = new Date(now.getTime());
@@ -178,6 +306,9 @@ function msUntilQuietHoursEnd(now = new Date()) {
   return Math.max(5000, endTarget.getTime() - now.getTime());
 }
 
+/**
+ * Cancels any pending settle timer and resets schedule metadata.
+ */
 function clearSettleTimer() {
   if (settleTimerId !== null) {
     clearTimeout(settleTimerId);
@@ -187,6 +318,12 @@ function clearSettleTimer() {
   pendingReason = "";
 }
 
+/**
+ * Schedules (or resets) the debounce timer for `pendingInboxFolders`.
+ * If currently inside quiet hours, extends the delay until quiet hours expire.
+ *
+ * @param {string|null} [customReasonPrefix=null]
+ */
 function schedulePendingInboxFlush(customReasonPrefix = null) {
   if (pendingInboxFolders.size === 0) {
     clearSettleTimer();
@@ -220,6 +357,11 @@ function schedulePendingInboxFlush(customReasonPrefix = null) {
   }, delayMs);
 }
 
+/**
+ * Drains `pendingInboxFolders` sequentially and runs `runHierarchicalSort` on each.
+ * @param {boolean} [ignoreQuietHours=false] True when triggered manually via popup button.
+ * @returns {Promise<void>}
+ */
 async function flushPendingInboxQueue(ignoreQuietHours = false) {
   if (pendingInboxFolders.size === 0) {
     clearSettleTimer();
@@ -251,6 +393,12 @@ async function flushPendingInboxQueue(ignoreQuietHours = false) {
   }
 }
 
+/**
+ * Queues the Inbox of eligible accounts once on Thunderbird launch when
+ * `startupCatchUpSort` is enabled. Shares `pendingInboxFolders` with
+ * `onNewMailReceived` so launch mail fetches coalesce into one pass.
+ * @returns {Promise<void>}
+ */
 async function queueStartupCatchUpSort() {
   if (startupCatchUpTriggered) return;
   startupCatchUpTriggered = true;
@@ -282,10 +430,28 @@ async function queueStartupCatchUpSort() {
   }
 }
 
+// ============================================================================
+// Chunked POP3 / IMAP Move Execution
+// ============================================================================
+
+/**
+ * Yields briefly (15 ms) between large `messages.move` chunks so Thunderbird's UI
+ * thread can repaint and process user input during multi-thousand-message POP3 moves.
+ * @returns {Promise<void>}
+ */
 function yieldToEventLoop() {
   return new Promise((resolve) => setTimeout(resolve, 15));
 }
 
+/**
+ * Moves message IDs in bounded chunks of `RUNTIME.moveBatchSize` (default 250).
+ * Tracks exact succeeded vs. failed counts so partial batch failures are reported.
+ *
+ * @param {number[]} ids
+ * @param {Object} destFolder Target `MailFolder`.
+ * @param {string} [labelPrefix="Moving"]
+ * @returns {Promise<{ movedCount: number, failedCount: number }>}
+ */
 async function moveMessagesInChunks(ids, destFolder, labelPrefix = "Moving") {
   if (!ids || ids.length === 0) return { movedCount: 0, failedCount: 0 };
   const chunkSize = RUNTIME.moveBatchSize || 250;
@@ -319,6 +485,15 @@ async function moveMessagesInChunks(ids, destFolder, labelPrefix = "Moving") {
   return { movedCount, failedCount };
 }
 
+// ============================================================================
+// Configuration Parsing & Lifecycle Initialization
+// ============================================================================
+
+/**
+ * Splits a comma- or newline-delimited string into a lowercase `Set`.
+ * @param {string} raw
+ * @returns {Set<string>}
+ */
 function parseTokenList(raw) {
   return new Set(
     (raw || "")
@@ -328,6 +503,11 @@ function parseTokenList(raw) {
   );
 }
 
+/**
+ * Parses `pattern = Target Folder` alias lines into structured rules.
+ * @param {string} raw
+ * @returns {Array<{ pattern: string, target: string }>}
+ */
 function parseAliasRules(raw) {
   const rules = [];
   for (const line of (raw || "").split(/\r?\n/)) {
@@ -344,6 +524,11 @@ function parseAliasRules(raw) {
   return rules;
 }
 
+/**
+ * Normalizes raw stored settings into typed runtime structures (`Set`, `Array`, clamped numbers).
+ * @param {Object} rawSettings
+ * @returns {Object}
+ */
 function buildRuntimeConfig(rawSettings) {
   const s = { ...DEFAULT_SETTINGS, ...rawSettings };
   const customProtected = parseTokenList(s.protectedFolders);
@@ -380,6 +565,11 @@ function buildRuntimeConfig(rawSettings) {
   };
 }
 
+/**
+ * Focuses an existing extension tab (`dashboard.html` or `help.html`) or opens a new one.
+ * @param {string} pageName
+ * @returns {Promise<void>}
+ */
 async function openExtensionTab(pageName) {
   const url = browser.runtime.getURL(pageName);
   const existing = await browser.tabs.query({ url });
@@ -390,6 +580,11 @@ async function openExtensionTab(pageName) {
   await browser.tabs.create({ url });
 }
 
+/**
+ * Cold-start initializer: loads settings, registers context menus, and triggers
+ * startup catch-up if enabled.
+ * @returns {Promise<void>}
+ */
 async function initExtension() {
   const stored = await browser.storage.local.get(DEFAULT_SETTINGS);
   RUNTIME = buildRuntimeConfig(stored);
@@ -397,6 +592,10 @@ async function initExtension() {
   await queueStartupCatchUpSort();
 }
 
+/**
+ * Hot-reloads settings when `browser.storage.local` changes and updates context menus.
+ * @returns {Promise<void>}
+ */
 async function reloadSettingsAndMenus() {
   const stored = await browser.storage.local.get(DEFAULT_SETTINGS);
   RUNTIME = buildRuntimeConfig(stored);
@@ -410,6 +609,12 @@ async function reloadSettingsAndMenus() {
 // Context Menus & Runtime Message Bus
 // ============================================================================
 
+/**
+ * Rebuilds the `folder_pane` context menu items according to `dryRunMode` and
+ * `showDestructiveMenus`. Works on both account headers (`selectedAccount`) and
+ * folder rows (`selectedFolder`).
+ * @returns {Promise<void>}
+ */
 async function rebuildContextMenus() {
   await browser.menus.removeAll();
 
@@ -629,6 +834,12 @@ browser.menus.onClicked.addListener(async (info) => {
 // Surgical Undo Last Sort
 // ============================================================================
 
+/**
+ * Resolves a folder object by exact `path` within a given account.
+ * @param {string} accountId
+ * @param {string} targetPath
+ * @returns {Promise<Object|null>}
+ */
 async function findFolderByPath(accountId, targetPath) {
   const account = await browser.accounts.get(accountId, true);
   if (!account || !account.folders) return null;
@@ -646,6 +857,11 @@ async function findFolderByPath(accountId, targetPath) {
   return search(account.folders);
 }
 
+/**
+ * Reverts the most recent live sort using `lastUndoJournal`: moves every message
+ * back to its `fromPath` and deletes any newly created folders that are now empty.
+ * @returns {Promise<void>}
+ */
 async function executeUndoLastSort() {
   const data = await browser.storage.local.get({ lastUndoJournal: null });
   const journal = data.lastUndoJournal;
@@ -675,6 +891,7 @@ async function executeUndoLastSort() {
       }
     }
 
+    // Delete deepest newly-created folders first so parent folders become empty in turn
     const createdPaths = (journal.createdPaths || []).sort((a, b) => b.length - a.length);
     for (const p of createdPaths) {
       const folderObj = await findFolderByPath(journal.accountId, p);
@@ -709,6 +926,12 @@ async function executeUndoLastSort() {
 // Protection, Active Mail Guards & Depth Helpers
 // ============================================================================
 
+/**
+ * Returns true if `folder` is a special system folder (`Drafts`, `Sent`, `Spam`,
+ * `Deleted`, etc.) or matches a user-configured protected folder name.
+ * @param {Object} folder
+ * @returns {boolean}
+ */
 function isProtectedSpecialFolder(folder) {
   if (!folder) return true;
   if (folder.type && BUILTIN_PROTECTED_TYPES.has(folder.type.toLowerCase())) {
@@ -720,6 +943,12 @@ function isProtectedSpecialFolder(folder) {
   return false;
 }
 
+/**
+ * Computes nesting depth of `folder` relative to `rootFolder` (`0` = `rootFolder` itself).
+ * @param {Object} rootFolder
+ * @param {Object} folder
+ * @returns {number}
+ */
 function getRelativeDepth(rootFolder, folder) {
   if (!rootFolder || !folder || folder.path === rootFolder.path) return 0;
   if (!folder.path.startsWith(rootFolder.path + "/")) return 0;
@@ -727,6 +956,12 @@ function getRelativeDepth(rootFolder, folder) {
   return rel.split("/").filter(Boolean).length;
 }
 
+/**
+ * Evaluates Active Mail Guards (`skipUnread`, `skipStarred`, `minAgeDays`).
+ * Messages returning `false` remain untouched in their current folder.
+ * @param {Object} msg Thunderbird `MessageHeader`.
+ * @returns {boolean}
+ */
 function passesActiveMailGuards(msg) {
   if (RUNTIME.skipUnread && msg.read === false) return false;
   if (RUNTIME.skipStarred && msg.flagged === true) return false;
@@ -742,6 +977,11 @@ function passesActiveMailGuards(msg) {
 // Account & Subtree Unsort Utilities
 // ============================================================================
 
+/**
+ * Finds the `type === "inbox"` folder for a given Thunderbird `accountId`.
+ * @param {string} accountId
+ * @returns {Promise<Object|null>}
+ */
 async function findAccountInbox(accountId) {
   const account = await browser.accounts.get(accountId, true);
   if (!account || !account.folders) return null;
@@ -760,6 +1000,12 @@ async function findAccountInbox(accountId) {
   return searchFolders(account.folders);
 }
 
+/**
+ * Collects all non-protected folders across an entire account (skipping `Drafts`,
+ * `Sent`, `Spam`, `Deleted`, etc. and all of their descendants).
+ * @param {string} accountId
+ * @returns {Promise<Object[]>}
+ */
 async function collectSafeAccountFolders(accountId) {
   const account = await browser.accounts.get(accountId, true);
   if (!account || !account.folders) return [];
@@ -780,6 +1026,11 @@ async function collectSafeAccountFolders(accountId) {
   return safeFolders;
 }
 
+/**
+ * Collects `rootFolder` and all non-protected descendant folders.
+ * @param {Object} rootFolder
+ * @returns {Promise<Object[]>}
+ */
 async function collectSafeSubtree(rootFolder) {
   if (isProtectedSpecialFolder(rootFolder)) return [];
 
@@ -800,6 +1051,11 @@ async function collectSafeSubtree(rootFolder) {
   return folders;
 }
 
+/**
+ * Unsort all non-protected folders across an entire account back into its Inbox.
+ * @param {string} accountId
+ * @returns {Promise<void>}
+ */
 async function unsortAccountToInbox(accountId) {
   const inboxFolder = await findAccountInbox(accountId);
   if (!inboxFolder) {
@@ -810,6 +1066,11 @@ async function unsortAccountToInbox(accountId) {
   await executeUnsortToInbox(allSafeFolders, inboxFolder);
 }
 
+/**
+ * Unsort a specific folder subtree back into its owning account's Inbox.
+ * @param {Object} targetFolder
+ * @returns {Promise<void>}
+ */
 async function unsortSubtreeToInbox(targetFolder) {
   if (isProtectedSpecialFolder(targetFolder)) {
     await reportIssue("Warning", targetFolder.path, "Skipped unsorting a protected folder");
@@ -824,6 +1085,13 @@ async function unsortSubtreeToInbox(targetFolder) {
   await executeUnsortToInbox(allSafeFolders, inboxFolder);
 }
 
+/**
+ * Moves all messages from `candidateFolders` (deepest-first) into `inboxFolder`
+ * and deletes each emptied folder once verified empty.
+ * @param {Object[]} candidateFolders
+ * @param {Object} inboxFolder
+ * @returns {Promise<void>}
+ */
 async function executeUnsortToInbox(candidateFolders, inboxFolder) {
   setStatusBadge(true, "Unsorting to Inbox...");
   try {
@@ -885,6 +1153,13 @@ async function executeUnsortToInbox(candidateFolders, inboxFolder) {
 // Fine-Grained Folder Merge Remediation
 // ============================================================================
 
+/**
+ * Appends `sourceName = targetName` to `customAliases` when `autoLearnOnMerge`
+ * is active so future runs automatically route `sourceName` into `targetName`.
+ * @param {string} sourceName
+ * @param {string} targetName
+ * @returns {Promise<void>}
+ */
 async function recordLearnedAlias(sourceName, targetName) {
   if (!RUNTIME.autoLearnOnMerge) return;
   const pattern = sourceName.trim().toLowerCase();
@@ -898,6 +1173,13 @@ async function recordLearnedAlias(sourceName, targetName) {
   await browser.storage.local.set({ customAliases: updated });
 }
 
+/**
+ * Consolidates `sourceFolder` (including nested subfolders) into `destParentFolder`
+ * and deletes `sourceFolder` once empty.
+ * @param {Object} sourceFolder
+ * @param {Object} destParentFolder
+ * @returns {Promise<void>}
+ */
 async function mergeFolderIntoTarget(sourceFolder, destParentFolder) {
   if (isProtectedSpecialFolder(sourceFolder) || sourceFolder.type === "inbox") return;
 
@@ -978,6 +1260,12 @@ async function mergeFolderIntoTarget(sourceFolder, destParentFolder) {
 // Hardened Domain, Display Name, Local-Part & Alias Helpers
 // ============================================================================
 
+/**
+ * Strips punctuation and corporate/service suffixes (`direct`, `accounts`, `calendar`, etc.)
+ * so related domains (e.g. `Zoho`, `Zohoaccounts`, `Zohocalendar`) normalize to `"zoho"`.
+ * @param {string} rawName
+ * @returns {string}
+ */
 function getDomainSkeleton(rawName) {
   return (rawName || "")
     .toLowerCase()
@@ -985,6 +1273,12 @@ function getDomainSkeleton(rawName) {
     .replace(STRIP_DOMAIN_TOKENS, "");
 }
 
+/**
+ * Computes Levenshtein edit distance between two short strings (early-exits at > 2).
+ * @param {string} a
+ * @param {string} b
+ * @returns {number}
+ */
 function editDistance(a, b) {
   if (Math.abs(a.length - b.length) > 2) return 99;
   const dp = Array.from({ length: a.length + 1 }, (_, i) => [i]);
@@ -1003,6 +1297,19 @@ function editDistance(a, b) {
   return dp[a.length][b.length];
 }
 
+/**
+ * Determines whether two domain skeletons represent the same brand family.
+ * Rationale:
+ *   - `minLen >= 4` allows 4-char roots (`zoho`, `zoom`, `meta`) to absorb
+ *     extended variants (`zohoaccounts`, `zoomwebinarsandevents`) without
+ *     false-matching short 2-3 char acronyms.
+ *   - `editDistance <= 1` on `>= 8` char skeletons merges minor hyphen/initial
+ *     typos (`steverlewis` vs `stevelewis`).
+ *
+ * @param {string} skelA
+ * @param {string} skelB
+ * @returns {boolean}
+ */
 function areRelatedBrands(skelA, skelB) {
   if (!skelA || !skelB) return false;
   if (skelA === skelB) return true;
@@ -1017,6 +1324,12 @@ function areRelatedBrands(skelA, skelB) {
   return false;
 }
 
+/**
+ * Rejects machine-generated hash/UUID local-parts (e.g. `"b7f92a8c1e"`, `"reply-88219a"`)
+ * so Pass 1B never creates single-use hash subfolders.
+ * @param {string} cleanLocal
+ * @returns {boolean}
+ */
 function isMachineGeneratedLocalPart(cleanLocal) {
   if (!cleanLocal || cleanLocal.length < 2) return true;
   if (cleanLocal.length > 24) return true;
@@ -1026,6 +1339,11 @@ function isMachineGeneratedLocalPart(cleanLocal) {
   return false;
 }
 
+/**
+ * Formats hyphen/underscore/dot-separated tokens into Title-Case (`"steve-r-lewis"` -> `"Steve-R-Lewis"`).
+ * @param {string} raw
+ * @returns {string}
+ */
 function formatTitleTokens(raw) {
   return raw
     .split(/[._\s-]+/)
@@ -1034,6 +1352,11 @@ function formatTitleTokens(raw) {
     .join("-");
 }
 
+/**
+ * Strips Windows-illegal filename characters (`<>:"/\|?*`) from folder names.
+ * @param {string} raw
+ * @returns {string}
+ */
 function formatCleanFolderTitle(raw) {
   return raw
     .trim()
@@ -1041,6 +1364,11 @@ function formatCleanFolderTitle(raw) {
     .replace(/\s+/g, " ");
 }
 
+/**
+ * Extracts and sanitizes the display name from `"Display Name <user@domain.com>"`.
+ * @param {string} headerStr
+ * @returns {string|null}
+ */
 function extractDisplayName(headerStr) {
   if (!headerStr) return null;
   const match = headerStr.match(/^"?([^"<]+?)"?\s*<[^>]+>/);
@@ -1050,6 +1378,11 @@ function extractDisplayName(headerStr) {
   return formatCleanFolderTitle(name);
 }
 
+/**
+ * Returns true if `name` is a generic relay platform name or stop-word.
+ * @param {string|null} name
+ * @returns {boolean}
+ */
 function isGenericRelayDisplay(name) {
   if (!name) return true;
   const lower = name.toLowerCase().trim();
@@ -1058,6 +1391,11 @@ function isGenericRelayDisplay(name) {
   return false;
 }
 
+/**
+ * Checks whether `fullDomain` matches (or is a subdomain of) `RUNTIME.relayDomains`.
+ * @param {string} fullDomain
+ * @returns {boolean}
+ */
 function isPlatformRelay(fullDomain) {
   if (!fullDomain) return false;
   if (RUNTIME.relayDomains.has(fullDomain)) return true;
@@ -1067,6 +1405,12 @@ function isPlatformRelay(fullDomain) {
   return false;
 }
 
+/**
+ * Checks user-defined `RUNTIME.aliasRules` against sender brand, domain, display name, and subject.
+ * @param {Object} msg
+ * @param {{ brand: string, fullDomain: string, displayName: string|null }} parsed
+ * @returns {string|null} Target folder name if matched.
+ */
 function matchCustomAlias(msg, parsed) {
   if (!RUNTIME.aliasRules.length) return null;
   const haystack = [
@@ -1084,6 +1428,11 @@ function matchCustomAlias(msg, parsed) {
   return null;
 }
 
+/**
+ * Parses an email header's `author` string into `{ brand, localPart, fullDomain, displayName }`.
+ * @param {string} author
+ * @returns {{ brand: string, localPart: string|null, fullDomain: string, displayName: string|null }|null}
+ */
 function parseAuthorAddress(author) {
   const match = author.match(/<([^>]+)>/) || author.match(/([^\s<>]+@[^\s<>]+)/);
   if (!match) return null;
@@ -1132,6 +1481,11 @@ function parseAuthorAddress(author) {
 // Hardened Subject Topic Extraction
 // ============================================================================
 
+/**
+ * Filters out noisy single tokens (stop-words, digits/currency, hex codes, ordinal dates).
+ * @param {string} word
+ * @returns {boolean}
+ */
 function isNoisyTopicToken(word) {
   const lower = word.toLowerCase();
   if (word.length < 3 || word.length > 26) return true;
@@ -1142,6 +1496,12 @@ function isNoisyTopicToken(word) {
   return false;
 }
 
+/**
+ * Extracts normalized 1-word and 2-word topic candidates from an email subject line
+ * after stripping reply/forward prefixes, URLs, reference/order IDs, and currencies.
+ * @param {string} subject
+ * @returns {string[]}
+ */
 function extractCandidateTopics(subject) {
   if (!subject) return [];
   const cleaned = subject
@@ -1176,6 +1536,11 @@ function extractCandidateTopics(subject) {
   return Array.from(candidates);
 }
 
+/**
+ * Returns only 2-word topic phrases from `subject` (used for cross-relay bridging).
+ * @param {string} subject
+ * @returns {string[]}
+ */
 function extractTwoWordPhrases(subject) {
   return extractCandidateTopics(subject).filter((t) => t.includes(" "));
 }
@@ -1184,6 +1549,17 @@ function extractTwoWordPhrases(subject) {
 // Cross-Message Identity & Subject-Bridge Graph
 // ============================================================================
 
+/**
+ * Builds cross-message lookup maps linking third-party relay senders (`zoom.us`,
+ * `zohocalendar.com`) back to their true parent organisations via:
+ *   1. Direct non-relay sender display names (`displayToBrand`),
+ *   2. Unique 2-word subject phrases owned by a single non-relay brand (`subjectPhraseToBrand`), and
+ *   3. `To:` recipient display names matching existing folders (e.g. `OUTSKILL <no-reply@zoom.us>`).
+ *
+ * @param {Object[]} allMessages
+ * @param {Map<string, Object>} existingFolderBySkel
+ * @returns {{ displayToBrand: Map<string, string>, subjectPhraseToBrand: Map<string, string> }}
+ */
 function buildIdentityGraph(allMessages, existingFolderBySkel) {
   const displayToBrand = new Map();
   const subjectPhraseToBrand = new Map();
@@ -1261,6 +1637,22 @@ function buildIdentityGraph(allMessages, existingFolderBySkel) {
   return { displayToBrand, subjectPhraseToBrand };
 }
 
+/**
+ * Resolves the canonical target `{ brand, localPart, isAlias }` for a single message
+ * in strict priority order:
+ *   0. Explicit Custom Brand Alias (`RUNTIME.aliasRules`)
+ *   1. Direct non-relay domain
+ *   2. Learned relay `displayToBrand` link
+ *   3. Unique 2-word `subjectPhraseToBrand` bridge
+ *   4. Existing folder match on `From` or `To` display name
+ *   5. Clean `From` display name fallback
+ *
+ * @param {Object} msg
+ * @param {Object} parsed
+ * @param {Map<string, Object>} existingFolderBySkel
+ * @param {{ displayToBrand: Map<string, string>, subjectPhraseToBrand: Map<string, string> }} identityGraph
+ * @returns {{ brand: string, localPart: string|null, isAlias: boolean }}
+ */
 function resolveMessageIdentity(msg, parsed, existingFolderBySkel, identityGraph) {
   const aliasTarget = matchCustomAlias(msg, parsed);
   if (aliasTarget) {
@@ -1326,6 +1718,12 @@ function resolveMessageIdentity(msg, parsed, existingFolderBySkel, identityGraph
 // Folder Tree & Message Helpers
 // ============================================================================
 
+/**
+ * Lists all message headers in `folder` by paginating `browser.messages.list()`.
+ * Reads from Thunderbird's `.msf` index without parsing full MIME bodies.
+ * @param {Object} folder
+ * @returns {Promise<Object[]>}
+ */
 async function getAllMessagesInFolder(folder) {
   const messages = [];
   let page = await browser.messages.list(folder);
@@ -1337,6 +1735,15 @@ async function getAllMessagesInFolder(folder) {
   return messages;
 }
 
+/**
+ * Finds an existing child folder (case-insensitive) or creates it—returning a
+ * virtual placeholder object (`isDryRunPlaceholder: true`) when `isDryRun` is true.
+ * @param {Object} parentFolder
+ * @param {string} targetName
+ * @param {boolean} isDryRun
+ * @param {Set<string>|null} createdPathsSet
+ * @returns {Promise<Object>}
+ */
 async function getOrCreateChildFolder(parentFolder, targetName, isDryRun, createdPathsSet) {
   if (!parentFolder.isDryRunPlaceholder) {
     const children = await browser.folders.getSubFolders(parentFolder, false);
@@ -1364,6 +1771,14 @@ async function getOrCreateChildFolder(parentFolder, targetName, isDryRun, create
 // Main Hierarchical Sort Pipeline
 // ============================================================================
 
+/**
+ * Executes the complete multi-pass hierarchical sort (or Dry-Run preview)
+ * starting at `targetRootFolder`.
+ *
+ * @param {Object} targetRootFolder
+ * @param {{ forceLive?: boolean }} [options={}]
+ * @returns {Promise<void>}
+ */
 async function runHierarchicalSort(targetRootFolder, options = {}) {
   const isDryRun = options.forceLive ? false : RUNTIME.dryRunMode;
   setStatusBadge(true, `Scanning ${targetRootFolder.name}...`);
@@ -1403,6 +1818,9 @@ async function runHierarchicalSort(targetRootFolder, options = {}) {
     const identityGraph = buildIdentityGraph(allMessages, existingFolderBySkel);
     setStatusBadge(true, `Sorting ${allMessages.length} emails...`);
 
+    // ------------------------------------------------------------------------
+    // PASS 1A: Canonical Domain, Custom Alias & Relay Entity Grouping
+    // ------------------------------------------------------------------------
     const newBrandSkels = new Map();
     const domainBuckets = new Map();
 
@@ -1467,6 +1885,7 @@ async function runHierarchicalSort(targetRootFolder, options = {}) {
       }
     }
 
+    // Collect non-relay domain candidates for dashboard.js Filter Exporter
     const filterCandidates = [];
     for (const bucket of domainBuckets.values()) {
       if (bucket.nonRelayDomains.size === 0) continue;
@@ -1479,6 +1898,9 @@ async function runHierarchicalSort(targetRootFolder, options = {}) {
       });
     }
 
+    // ------------------------------------------------------------------------
+    // PASS 1B: Local-Part / Relay Sender Sub-Clustering & Chunked Moves
+    // ------------------------------------------------------------------------
     const movePlan = new Map();
     const foldersForSubjectPass = new Map();
     foldersForSubjectPass.set(targetRootFolder.path, targetRootFolder);
@@ -1573,6 +1995,9 @@ async function runHierarchicalSort(targetRootFolder, options = {}) {
       }
     }
 
+    // ------------------------------------------------------------------------
+    // PASS 2: Subject Phrase Sub-Clustering inside Active Leaf Folders
+    // ------------------------------------------------------------------------
     if (RUNTIME.enableSubjectSplit) {
       for (const folder of foldersForSubjectPass.values()) {
         if (folder.isDryRunPlaceholder) continue;
@@ -1630,6 +2055,9 @@ async function runHierarchicalSort(targetRootFolder, options = {}) {
       }
     }
 
+    // ------------------------------------------------------------------------
+    // PASS 3: Year-Based Splitting for High-Volume Folders
+    // ------------------------------------------------------------------------
     if (RUNTIME.yearSplitThreshold > 0) {
       for (const folder of foldersForSubjectPass.values()) {
         if (folder.isDryRunPlaceholder || folder.path === targetRootFolder.path) continue;

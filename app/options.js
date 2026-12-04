@@ -1,3 +1,16 @@
+/**
+ * @fileoverview Options page controller (`options.html`).
+ *
+ * Persists user configuration in `browser.storage.local` under the same keys
+ * defined in `DEFAULT_SETTINGS` inside `background.js`. Changing any setting
+ * triggers `browser.storage.onChanged` in `background.js` so runtime rules and
+ * context menus update immediately without restarting Thunderbird.
+ */
+
+/**
+ * Default configuration schema (must remain synchronized with `DEFAULT_SETTINGS` in `background.js`).
+ * @type {Object}
+ */
 const DEFAULT_SETTINGS = {
   minDomainCount: 2,
   minLocalPartCount: 2,
@@ -52,6 +65,11 @@ const DEFAULT_SETTINGS = {
   ].join(", ")
 };
 
+/**
+ * Displays a transient confirmation or error message in the options toolbar.
+ * @param {string} msg
+ * @param {boolean} [isError=false]
+ */
 function showStatus(msg, isError = false) {
   const el = document.getElementById("status");
   el.style.color = isError ? "#cf222e" : "#1a7f37";
@@ -61,6 +79,12 @@ function showStatus(msg, isError = false) {
   }, 3500);
 }
 
+/**
+ * Enumerates Thunderbird mail accounts (excluding Local Folders where `type === "none"`)
+ * and renders checkboxes for per-account incoming & startup sorting.
+ * @param {string[]} selectedIds
+ * @returns {Promise<void>}
+ */
 async function renderAccountCheckboxes(selectedIds) {
   const container = document.getElementById("accountCheckboxes");
   try {
@@ -87,6 +111,11 @@ async function renderAccountCheckboxes(selectedIds) {
   }
 }
 
+/**
+ * Populates all form controls from a settings object.
+ * @param {Object} settings
+ * @returns {Promise<void>}
+ */
 async function populateForm(settings) {
   document.getElementById("minDomainCount").value = settings.minDomainCount;
   document.getElementById("minLocalPartCount").value = settings.minLocalPartCount;
@@ -121,6 +150,10 @@ async function populateForm(settings) {
   await renderAccountCheckboxes(settings.autoSortAccountIds);
 }
 
+/**
+ * Reads and clamps all form inputs into a validated settings object.
+ * @returns {Object}
+ */
 function readForm() {
   const checkedAccountIds = Array.from(document.querySelectorAll(".acc-checkbox:checked"))
     .map((cb) => cb.value);
@@ -157,6 +190,10 @@ function readForm() {
   };
 }
 
+/**
+ * Loads settings from `browser.storage.local` and renders the form on page load.
+ * @returns {Promise<void>}
+ */
 async function loadOptions() {
   const stored = await browser.storage.local.get(DEFAULT_SETTINGS);
   await populateForm({ ...DEFAULT_SETTINGS, ...stored });
