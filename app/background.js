@@ -1,5 +1,5 @@
 /**
- * @fileoverview Background service script for Auto Hierarchical Sorter (v3.6.1).
+ * @fileoverview Background service script for Auto Hierarchical Sorter (v3.6.2).
  *
  * ============================================================================
  * ARCHITECTURE & STORAGE SCHEMA OVERVIEW (FOR HUMAN & MACHINE DEVELOPERS)
@@ -704,6 +704,14 @@ browser.storage.onChanged.addListener((changes, areaName) => {
   if (areaName === "local") {
     reloadSettingsAndMenus();
   }
+});
+
+browser.runtime.onInstalled.addListener(() => {
+  initExtension();
+});
+
+browser.runtime.onStartup.addListener(() => {
+  initExtension();
 });
 
 initExtension();
@@ -1552,7 +1560,7 @@ const WINDOWS_RESERVED_NAMES = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])$/i;
 function sanitizeFolderSegment(name) {
   let cleaned = String(name || "")
     .trim()
-    .replace(/[<>:"/\\|?*\x00-\x1f]+/g, "")
+    .replace(/[<>:"\/\\|?*\x00-\x1f]+/g, "")
     .replace(/\s+/g, " ")
     .replace(/^[.\s]+|[.\s]+$/g, "")
     .slice(0, 64)

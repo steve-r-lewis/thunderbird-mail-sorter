@@ -1,5 +1,5 @@
-# Auto Hierarchical Sorter v3.6.1
+# Auto Hierarchical Sorter v3.6.2
 
-## Release Notes (v3.6.1 — Controlled Incremental Passes for 10k–50k Inboxes)
-- **Max Messages Per Run (`maxMessagesPerRun`):** Added a configurable cap in **Settings → Section 1** (`0` = Unlimited, or e.g. `2000` / `5000`) that limits how many sortable emails are processed in a single run after Active Mail Guards are applied.
-- **Deferred Count Reporting & Undo Compatibility:** Reports how many eligible messages were deferred to subsequent runs in both the **Dry-Run Preview** banner and **Activity Log**, and scales the undo journal limit up to `5,000` entries when `maxMessagesPerRun` is used.
+## Release Notes (v3.6.2)
+- **Fixed Background Script Regex Syntax Error:** Escaped the `/` character inside the `sanitizeFolderSegment` regular expression (`/[<>:"\/\\|?*\x00-\x1f]+/g`) which had prevented `background.js` from loading and registering the `folder_pane` right-click context menu in `v3.6.0`/`v3.6.1`.
+- **Lifecycle Menu Registration:** Added explicit `browser.runtime.onInstalled` and `browser.runtime.onStartup` listeners alongside `initExtension()` so context menus always rebuild cleanly upon extension update or Thunderbird startup.
