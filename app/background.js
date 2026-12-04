@@ -1,5 +1,5 @@
 /**
- * @fileoverview Background service script for Auto Hierarchical Sorter (v3.5.4).
+ * @fileoverview Background service script for Auto Hierarchical Sorter (v3.5.5).
  *
  * ============================================================================
  * ARCHITECTURE & STORAGE SCHEMA OVERVIEW (FOR HUMAN & MACHINE DEVELOPERS)
@@ -644,6 +644,14 @@ async function rebuildContextMenus() {
     });
 
     browser.menus.create({
+      id: "prune-empty-folders",
+      title: RUNTIME.dryRunMode
+        ? "Prune Empty Folders (Leaf-to-Root) [DRY RUN PREVIEW]"
+        : "Prune Empty Folders (Leaf-to-Root)",
+      contexts: ["folder_pane"]
+    });
+
+    browser.menus.create({
       id: "sep-1",
       type: "separator",
       contexts: ["folder_pane"]
@@ -807,6 +815,13 @@ browser.menus.onClicked.addListener(async (info) => {
       }
     } catch (err) {
       await reportIssue("Error", selectedFolder?.path || selectedAccount?.name || "Unsort", "Unsort to Inbox failed", err);
+      setStatusBadge(false);
+    }
+  } else if (info.menuItemId === "prune-empty-folders") {
+    try {
+      await runStandalonePruneEmptyBranches(selectedAccount, selectedFolder);
+    } catch (err) {
+      await reportIssue("Error", selectedFolder?.path || selectedAccount?.name || "Prune", "Prune Empty Folders failed", err);
       setStatusBadge(false);
     }
   } else if (info.menuItemId === "merge-mark-source" && selectedFolder) {
@@ -1156,26 +1171,18 @@ async function executeUnsortToInbox(candidateFolders, inboxFolder) {
       }
     }
 
-    // Re-query the live account folder tree so freshly emptied folders have current handles
-    // and are deleted strictly deepest-first (children before parents).
-    if (RUNTIME.dryRunMode) {
-      for (const folder of deepestFirst) {
-        if (folder.path === inboxFolder.path || folder.type === "inbox" || isProtectedSpecialFolder(folder)) {
-          continue;
-        }
-        deletedFolders++;
-      }
-    } else {
-      const cleanupResult = await deleteEmptyFoldersDeepestFirst(inboxFolder.accountId, inboxFolder);
-      deletedFolders = cleanupResult.deletedCount;
-    }
+    // Re-query the live account folder tree and prune empty branches strictly leaf-to-root.
+    const pruneResult = await pruneEmptyBranches(inboxFolder.accountId, null, {
+      dryRun: RUNTIME.dryRunMode
+    });
+    deletedFolders = pruneResult.deletedCount;
 
     await appendActivityLog(
       RUNTIME.dryRunMode ? "Dry-Run Unsort" : "Unsort",
       inboxFolder.path,
       `${RUNTIME.dryRunMode ? "Would move" : "Moved"} ${totalMoved} messages to Inbox` +
       (totalFailed > 0 ? ` (${totalFailed} failed)` : "") +
-      `, ${RUNTIME.dryRunMode ? "would delete" : "deleted"} ${deletedFolders} empty folders`
+      `, ${RUNTIME.dryRunMode ? "would prune" : "pruned"} ${deletedFolders} empty folders`
     );
   } finally {
     setStatusBadge(false);
@@ -1183,24 +1190,27 @@ async function executeUnsortToInbox(candidateFolders, inboxFolder) {
 }
 
 /**
- * Collects a flat list of all non-protected folders (excluding Inbox) in an account
- * and sorts them deepest-first by path depth so leaf subfolders are evaluated and
- * removed before their parent directories.
+ * Collects all non-protected folders (never `inbox`, `Drafts`, `Sent`, `Spam`, `Deleted`, etc.)
+ * within an account or beneath an optional `scopeRootFolder`, ordered strictly leaf-to-root
+ * (highest path segment depth first, then longest path string).
  *
  * @param {string} accountId
- * @param {Object} inboxFolder
+ * @param {Object|null} [scopeRootFolder=null] Optional subtree root; null scans the entire account.
  * @returns {Promise<Object[]>}
  */
-async function collectDeepestNonProtectedFolders(accountId, inboxFolder) {
+async function collectPrunableFoldersLeafFirst(accountId, scopeRootFolder = null) {
   const account = await browser.accounts.get(accountId, true);
   if (!account || !account.folders) return [];
 
+  const scopePath = scopeRootFolder ? scopeRootFolder.path : null;
   const collected = [];
 
   function walk(list, parentProtected) {
     for (const f of list) {
       const isProtected = parentProtected || isProtectedSpecialFolder(f);
-      if (!isProtected && f.type !== "inbox" && f.path !== inboxFolder.path) {
+      const inScope = !scopePath || f.path === scopePath || f.path.startsWith(scopePath + "/");
+
+      if (!isProtected && inScope && f.type !== "inbox") {
         collected.push(f);
       }
       if (f.subFolders && f.subFolders.length > 0) {
@@ -1211,7 +1221,6 @@ async function collectDeepestNonProtectedFolders(accountId, inboxFolder) {
 
   walk(account.folders, false);
 
-  // Sort deepest folders first: more path segments first, then longer path string
   return collected.sort((a, b) => {
     const depthA = String(a.path || "").split("/").filter(Boolean).length;
     const depthB = String(b.path || "").split("/").filter(Boolean).length;
@@ -1221,44 +1230,92 @@ async function collectDeepestNonProtectedFolders(accountId, inboxFolder) {
 }
 
 /**
- * Deletes every empty non-protected folder in an account deepest-first.
- * Retries passes up to 3 times so parent folders become eligible once children are removed.
+ * Reusable leaf-to-root empty branch pruner.
+ * Walks from the deepest tip of every branch inward toward the root, deleting each
+ * folder only when it contains 0 messages and 0 remaining child subfolders.
+ * In `dryRun` mode, simulates branch collapse bottom-up without deleting anything.
  *
  * @param {string} accountId
- * @param {Object} inboxFolder
- * @returns {Promise<{ deletedCount: number, skippedNonEmpty: number }>}
+ * @param {Object|null} [scopeRootFolder=null] Optional subtree root; null prunes the full account.
+ * @param {{ dryRun?: boolean }} [options={}]
+ * @returns {Promise<{ deletedCount: number, prunedPaths: string[] }>}
  */
-async function deleteEmptyFoldersDeepestFirst(accountId, inboxFolder) {
-  let deletedCount = 0;
-  let skippedNonEmpty = 0;
+async function pruneEmptyBranches(accountId, scopeRootFolder = null, options = {}) {
+  const isDryRun = Boolean(options.dryRun);
+  const prunedPaths = [];
+  const virtualDeleted = new Set();
 
-  for (let pass = 0; pass < 3; pass++) {
+  // Up to 6 passes ensure deep chains (e.g. Root -> A -> B -> C -> D) collapse completely
+  // from leaf D inward to A even when Thunderbird caches intermediate child counts.
+  for (let pass = 0; pass < 6; pass++) {
     let passDeleted = 0;
-    skippedNonEmpty = 0;
-    const candidates = await collectDeepestNonProtectedFolders(accountId, inboxFolder);
+    const candidates = await collectPrunableFoldersLeafFirst(accountId, scopeRootFolder);
     if (candidates.length === 0) break;
 
     for (const folder of candidates) {
+      if (virtualDeleted.has(folder.path)) continue;
+
       try {
         const remainingMsgs = await getAllMessagesInFolder(folder);
-        const remainingSubs = await browser.folders.getSubFolders(folder, false);
-        if (remainingMsgs.length === 0 && remainingSubs.length === 0) {
+        if (remainingMsgs.length > 0) continue;
+
+        const directSubs = await browser.folders.getSubFolders(folder, false);
+        const activeSubs = directSubs.filter((sub) => !virtualDeleted.has(sub.path));
+        if (activeSubs.length > 0) continue;
+
+        if (!isDryRun) {
           await browser.folders.delete(folder);
-          deletedCount += 1;
-          passDeleted += 1;
-        } else if (remainingMsgs.length > 0) {
-          skippedNonEmpty += 1;
         }
+        virtualDeleted.add(folder.path);
+        prunedPaths.push(folder.path);
+        passDeleted += 1;
       } catch (err) {
-        await reportIssue("Warning", folder.path, "Could not delete empty folder during unsort", err);
+        await reportIssue("Warning", folder.path, "Could not prune empty folder", err);
       }
     }
 
     if (passDeleted === 0) break;
-    await yieldToEventLoop();
+    if (!isDryRun) {
+      await yieldToEventLoop();
+    }
   }
 
-  return { deletedCount, skippedNonEmpty };
+  return { deletedCount: prunedPaths.length, prunedPaths };
+}
+
+/**
+ * Standalone context menu action handler for "Prune Empty Folders (Leaf-to-Root)".
+ * Removes empty nested folder branches without moving any messages.
+ *
+ * @param {Object|null} selectedAccount
+ * @param {Object|null} selectedFolder
+ * @returns {Promise<void>}
+ */
+async function runStandalonePruneEmptyBranches(selectedAccount, selectedFolder) {
+  if (selectedFolder && isProtectedSpecialFolder(selectedFolder)) {
+    await reportIssue("Warning", selectedFolder.path, "Cannot prune a protected special folder");
+    return;
+  }
+
+  const accountId = selectedFolder ? selectedFolder.accountId : selectedAccount?.id;
+  if (!accountId) return;
+
+  const targetLabel = selectedFolder ? selectedFolder.path : (selectedAccount?.name || accountId);
+  setStatusBadge(true, `Pruning empty folders in ${selectedFolder ? selectedFolder.name : targetLabel}...`);
+
+  try {
+    const result = await pruneEmptyBranches(accountId, selectedFolder || null, {
+      dryRun: RUNTIME.dryRunMode
+    });
+
+    await appendActivityLog(
+      RUNTIME.dryRunMode ? "Dry-Run Prune" : "Prune Empty",
+      targetLabel,
+      `${RUNTIME.dryRunMode ? "Would prune" : "Pruned"} ${result.deletedCount} empty folder(s) leaf-to-root`
+    );
+  } finally {
+    setStatusBadge(false);
+  }
 }
 
 // ============================================================================
