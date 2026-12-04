@@ -1,5 +1,5 @@
 /**
- * @fileoverview Background service script for Auto Hierarchical Sorter (v3.5.7).
+ * @fileoverview Background service script for Auto Hierarchical Sorter (v3.5.8).
  *
  * ============================================================================
  * ARCHITECTURE & STORAGE SCHEMA OVERVIEW (FOR HUMAN & MACHINE DEVELOPERS)
@@ -1257,7 +1257,7 @@ async function pruneEmptyBranches(accountId, scopeRootFolder = null, options = {
 
       try {
         const folderRef = folder.id || folder;
-        const remainingMsgs = await getAllMessagesInFolder(folder);
+        const remainingMsgs = await getAllMessagesInFolder(folderRef);
         if (remainingMsgs.length > 0) continue;
 
         const directSubs = await browser.folders.getSubFolders(folderRef, false);
@@ -1265,13 +1265,14 @@ async function pruneEmptyBranches(accountId, scopeRootFolder = null, options = {
         if (activeSubs.length > 0) continue;
 
         if (!isDryRun) {
-          // Try deleting by folder.id first (Thunderbird 121+), then fall back to the
-          // full folder object handle if Thunderbird expects a MailFolder instance.
+          // Re-fetch live account tree so folder.id and folder object are fresh
+          const liveFolder = await findFolderByPath(accountId, folder.path) || folder;
+          const liveRef = liveFolder.id || liveFolder;
           try {
-            await browser.folders.delete(folder.id || folder);
+            await browser.folders.delete(liveRef);
           } catch (idErr) {
-            if (folder.id) {
-              await browser.folders.delete(folder);
+            if (liveFolder.id) {
+              await browser.folders.delete(liveFolder);
             } else {
               throw idErr;
             }
@@ -1281,7 +1282,12 @@ async function pruneEmptyBranches(accountId, scopeRootFolder = null, options = {
         prunedPaths.push(folder.path);
         passDeleted += 1;
       } catch (err) {
-        await reportIssue("Warning", folder.path, `Could not prune empty folder (id=${folder.id || "none"})`, err);
+        await reportIssue(
+          "Warning",
+          folder.path,
+          `Could not prune empty folder (id=${folder.id || "none"}, type=${folder.type || "none"})`,
+          err
+        );
       }
     }
 

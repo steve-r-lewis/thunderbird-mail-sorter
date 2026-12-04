@@ -1,4 +1,4 @@
-# Auto Hierarchical Sorter v3.5.7
+# Auto Hierarchical Sorter v3.5.8
 
-## Release Notes (v3.5.7)
-- **Fallback Handle & Diagnostic Logging in `pruneEmptyBranches`:** Attempts `browser.folders.delete(folder.id)` first, retries with the `folder` object handle if needed, and includes `folder.id` in warning reports if Thunderbird rejects deletion.
+## Release Notes (v3.5.8)
+- **Fresh Live Folder Lookup & Detailed Diagnostics in `pruneEmptyBranches`:** Re-resolves the live folder handle from the account tree right before `browser.folders.delete()` and includes `id` and `type` in any warning report if Thunderbird rejects deletion.
