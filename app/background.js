@@ -2031,12 +2031,38 @@ async function getOrCreateChildFolder(parentFolder, targetName, isDryRun, create
  * caller can leave those messages in the parent folder instead.
  * @returns {Promise<Object|null>}
  */
+let folderCreateFailureStreak = 0;
+const FOLDER_CREATE_FAILURE_LIMIT = 5;
+
 async function tryGetOrCreateChildFolder(parentFolder, targetName, isDryRun, createdPathsSet) {
+  const safeName = sanitizeFolderSegment(targetName) || "Sorted";
+  // Circuit breaker: once Thunderbird has refused several creations in a row it is
+  // refusing all of them; stop hammering it and only use folders that already exist.
+  if (!isDryRun && folderCreateFailureStreak >= FOLDER_CREATE_FAILURE_LIMIT) {
+    if (parentFolder.isDryRunPlaceholder) return null;
+    try {
+      const children = await browser.folders.getSubFolders(parentFolder.id || parentFolder, false);
+      return children.find((f) => f.name.toLowerCase() === safeName.toLowerCase()) || null;
+    } catch (_) {
+      return null;
+    }
+  }
   try {
-    return await getOrCreateChildFolder(parentFolder, targetName, isDryRun, createdPathsSet);
+    const folder = await getOrCreateChildFolder(parentFolder, targetName, isDryRun, createdPathsSet);
+    folderCreateFailureStreak = 0;
+    return folder;
   } catch (err) {
-    const safeName = sanitizeFolderSegment(targetName) || "Sorted";
+    folderCreateFailureStreak += 1;
     if (createdPathsSet) createdPathsSet.delete(`${parentFolder.path}/${safeName}`);
+    if (folderCreateFailureStreak === FOLDER_CREATE_FAILURE_LIMIT) {
+      await reportIssue(
+        "Error",
+        parentFolder.path,
+        `Thunderbird refused ${FOLDER_CREATE_FAILURE_LIMIT} folder creations in a row; no further new folders will be created this run (messages for existing folders are still sorted)`,
+        err
+      );
+      return null;
+    }
     await reportIssue(
       "Warning",
       parentFolder.path,
@@ -2064,6 +2090,7 @@ async function runHierarchicalSort(targetRootFolder, options = {}) {
   let currentStage = `Scanning ${targetRootFolder.path}`;
   setStatusBadge(true, `Scanning ${targetRootFolder.name}...`);
 
+  folderCreateFailureStreak = 0;
   const undoMoves = [];
   const createdPathsSet = new Set();
   const dryRunEntries = [];
