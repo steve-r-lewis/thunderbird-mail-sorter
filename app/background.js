@@ -1,5 +1,5 @@
 /**
- * @fileoverview Background service script for Auto Hierarchical Sorter (v3.6.7).
+ * @fileoverview Background service script for Auto Hierarchical Sorter (v3.6.8).
  *
  * ============================================================================
  * ARCHITECTURE & STORAGE SCHEMA OVERVIEW (FOR HUMAN & MACHINE DEVELOPERS)
@@ -230,7 +230,8 @@ const BUILTIN_TOPIC_STOP_WORDS = new Set((
   "trying help helps love loves still " +
   // 3.6.7: more words that named folders without saying what was in them
   "number numbers item items plus improve bring colleagues doors book plan save saving exclusive " +
-  "register registered special requested supports feature features learn build happening receive joining"
+  "register registered special requested supports feature features learn build happening receive joining " +
+  "com org net www"
 ).split(" "));
 
 /** A brand folder needs this many emails before it is split into sender sub-folders. */
@@ -1895,7 +1896,7 @@ function isNoisyTopicToken(word) {
  * @param {string} subject
  * @returns {string[]}
  */
-function extractCandidateTopics(subject) {
+function extractCandidateTopics(subject, options = {}) {
   if (!subject) return [];
   const cleaned = subject
     .replace(/^((re|fwd|fw)\s*:\s*)+/gi, "")
@@ -1904,12 +1905,15 @@ function extractCandidateTopics(subject) {
     .replace(/\b(inv|ord|ref|id|no|case|ticket)[-_#:\s]*[a-z0-9-]+\b/gi, " ")
     .replace(/[#@]\S+/g, " ")
     .replace(/[$£€¥]\s*[0-9.,]+/g, " ")
-    .replace(/[^\w\s-]/g, " ")
+    .replace(/['\u2019]s\b/gi, "")
+    .replace(/['\u2019]/g, "")
+    // Punctuation ends a phrase: "|" ":" "?" etc. become a break, so no topic spans them.
+    .replace(/[^\w\s-]+/g, " . ")
     .trim();
 
-  const words = cleaned
-    .split(/\s+/)
-    .filter((w) => !isNoisyTopicToken(w));
+  // Lone dashes are separators, not words ("Counter - Waitrose" is still a pair).
+  const tokens = cleaned.split(/\s+/).filter((w) => w && !/^-+$/.test(w)).map((w) => (w === "." ? "" : w));
+  const words = tokens.filter((w) => w && !isNoisyTopicToken(w));
 
   const candidates = new Set();
 
@@ -1917,9 +1921,17 @@ function extractCandidateTopics(subject) {
     candidates.add(w.charAt(0).toUpperCase() + w.slice(1).toLowerCase());
   }
 
-  for (let i = 0; i < words.length - 1; i++) {
-    if (words[i].toLowerCase() === words[i + 1].toLowerCase()) continue;
-    const phrase = `${words[i]} ${words[i + 1]}`
+  // Two-word topics only from words that stand next to each other in the subject:
+  // "Beware of Bad Actors" no longer makes "Beware Bad", nor "Rubber 4 Roofs" "Rubber Roofs".
+  // (Sender bridging keeps the looser pairing over the remaining words: "Generative AI
+  // Mastermind" from Zoom still matches Outskill's "Generative Mastermind".)
+  const pairSource = options.loosePairs ? words : tokens;
+  for (let i = 0; i < pairSource.length - 1; i++) {
+    const a = pairSource[i];
+    const b = pairSource[i + 1];
+    if (!a || !b || isNoisyTopicToken(a) || isNoisyTopicToken(b)) continue;
+    if (a.toLowerCase() === b.toLowerCase()) continue;
+    const phrase = `${a} ${b}`
       .split(" ")
       .map((w) => w.charAt(0).toUpperCase() + w.slice(1).toLowerCase())
       .join(" ");
@@ -1935,7 +1947,7 @@ function extractCandidateTopics(subject) {
  * @returns {string[]}
  */
 function extractTwoWordPhrases(subject) {
-  return extractCandidateTopics(subject).filter((t) => t.includes(" "));
+  return extractCandidateTopics(subject, { loosePairs: true }).filter((t) => t.includes(" "));
 }
 
 // ============================================================================
@@ -2206,7 +2218,11 @@ function matchAuthorInSubject(subject, authors) {
     if (/,|\band\b|&/i.test(named)) return null;
     const words = Array.from(nameTokens(named));
     if (words.length < 2) return null;
-    const hits = authors.filter((a) => isSameIdentityName(a, named) || words.every((w) => nameTokens(a).has(w)));
+    // An author whose name is exactly the one named wins over longer names that contain it
+    // ("David Rothkopf" over "Deep State with David Rothkopf").
+    const exact = authors.filter((a) => isSameIdentityName(a, named));
+    if (exact.length === 1) return exact[0];
+    const hits = authors.filter((a) => words.every((w) => nameTokens(a).has(w)));
     return hits.length === 1 ? hits[0] : null;
   }
   return null;
@@ -3002,6 +3018,12 @@ async function runHierarchicalSort(targetRootFolder, options = {}) {
           for (const msg of localMsgs) assign(msg, otherBrand, "Pass 1 (Domain)");
         }
       }
+      // A new brand folder left with too few emails once others moved on (Mozilla's mail
+      // went to Firefox) is not created: its remaining mail stays where it is.
+      let remainingAll = ungrouped.length;
+      for (const localMsgs of localGroups.values()) remainingAll += localMsgs.length;
+      if (!bucket.existingFolder && domainNode.isNew && remainingAll < minNewBrand) continue;
+
       // Split by sender only when it separates something: at least two senders with
       // enough mail each, in a brand folder big enough to need it.
       let remaining = ungrouped.length;

@@ -1,4 +1,13 @@
-# Auto Hierarchical Sorter v3.6.7
+# Auto Hierarchical Sorter v3.6.8
+
+## Release Notes (v3.6.8)
+
+From the 3.6.7 Dry-Run (808 new folders, 320 directly under Inbox):
+
+* **No near-empty brand folders:** a new brand folder whose mail mostly went to another brand (Mozilla's Firefox sign-ins went to Firefox) is not created for the 1 or 2 emails left; they stay where they are.
+* **Live videos reach the right host:** an author named exactly in "Live video with David Rothkopf and … now" wins over longer names that contain it ("Deep State with David Rothkopf").
+* **Two-word topics only from neighbouring words:** words dropped in between ("Beware *of* Bad Actors", "Rubber *4* Roofs") or punctuation ("Home? Change") no longer join into a topic. Leftover web endings ("com", "org") are ignored.
+
 
 ## Release Notes (v3.6.7)
 
