@@ -1,4 +1,12 @@
-# Auto Hierarchical Sorter v3.6.8
+# Auto Hierarchical Sorter v3.6.9
+
+## Release Notes (v3.6.9)
+
+From the 3.6.8 Dry-Run (811 new folders, 319 directly under Inbox):
+
+* **No folders named after contractions:** "You're", "You've", "We've", "Don't" and similar words no longer become topic folders (`Youre`, `Youve`, `Weve`, `Dont`). "Something", "anything", "everything" and "nothing" are ignored too.
+* **Live videos with several hosts:** each host in "Live video with Greg Williams and Azeem Azhar now" is tried in turn, so the email reaches the first host who has a folder (Azeem Azhar) instead of staying under Substack.
+* **Apostrophes kept in folder names:** an apostrophe inside a word stays ("Kyla's Newsletter", "Danny O'Brien"); stray quote marks are still removed. Existing folders without the apostrophe ("Kylas Newsletter") are still matched and reused.
 
 ## Release Notes (v3.6.8)
 
