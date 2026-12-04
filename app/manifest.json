@@ -1,0 +1,22 @@
+{
+  "manifest_version": 2,
+  "name": "Auto Hierarchical Sorter",
+  "version": "2.2.0",
+  "description": "Recursively auto-sorts Thunderbird folders by issuing domain, platform relay identity linking, sender local-part, and repeating subject topics.",
+  "permissions": [
+    "accountsRead",
+    "accountsFolders",
+    "messagesRead",
+    "messagesMove",
+    "menus"
+  ],
+  "background": {
+    "scripts": ["background.js"]
+  },
+  "applications": {
+    "gecko": {
+      "id": "hierarchical-sorter@steve-lewis.uk",
+      "strict_min_version": "115.0"
+    }
+  }
+}
