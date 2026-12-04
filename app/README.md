@@ -1,4 +1,4 @@
-# Auto Hierarchical Sorter v3.5.3
+# Auto Hierarchical Sorter v3.5.4
 
-## Release Notes (v3.5.3)
-- **One-Click Copy for Complementary Filter Rules:** Added a **Copy msgFilterRules.dat Snippet** button alongside the download and JSON export controls in `dashboard.html` with clipboard fallback support and visual confirmation (`Copied!`).
+## Release Notes (v3.5.4)
+- **Deepest-First Empty Folder Cleanup (`deleteEmptyFoldersDeepestFirst`):** Re-queries the live account folder tree after moving messages to Inbox and removes empty non-protected subfolders deepest-first across multi-level passes without touching `Drafts`, `Sent`, `Spam`, `Deleted`, or `Inbox`.

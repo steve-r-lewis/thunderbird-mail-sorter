@@ -1,5 +1,5 @@
 /**
- * @fileoverview Background service script for Auto Hierarchical Sorter (v3.5.3).
+ * @fileoverview Background service script for Auto Hierarchical Sorter (v3.5.4).
  *
  * ============================================================================
  * ARCHITECTURE & STORAGE SCHEMA OVERVIEW (FOR HUMAN & MACHINE DEVELOPERS)
@@ -1156,24 +1156,18 @@ async function executeUnsortToInbox(candidateFolders, inboxFolder) {
       }
     }
 
-    for (const folder of deepestFirst) {
-      if (folder.path === inboxFolder.path || folder.type === "inbox" || isProtectedSpecialFolder(folder)) {
-        continue;
-      }
-      if (RUNTIME.dryRunMode) {
-        deletedFolders++;
-        continue;
-      }
-      try {
-        const remainingMsgs = await getAllMessagesInFolder(folder);
-        const remainingSubs = await browser.folders.getSubFolders(folder, false);
-        if (remainingMsgs.length === 0 && remainingSubs.length === 0) {
-          await browser.folders.delete(folder);
-          deletedFolders++;
+    // Re-query the live account folder tree so freshly emptied folders have current handles
+    // and are deleted strictly deepest-first (children before parents).
+    if (RUNTIME.dryRunMode) {
+      for (const folder of deepestFirst) {
+        if (folder.path === inboxFolder.path || folder.type === "inbox" || isProtectedSpecialFolder(folder)) {
+          continue;
         }
-      } catch (err) {
-        await reportIssue("Warning", folder.path, "Could not delete folder during unsort", err);
+        deletedFolders++;
       }
+    } else {
+      const cleanupResult = await deleteEmptyFoldersDeepestFirst(inboxFolder.accountId, inboxFolder);
+      deletedFolders = cleanupResult.deletedCount;
     }
 
     await appendActivityLog(
@@ -1186,6 +1180,85 @@ async function executeUnsortToInbox(candidateFolders, inboxFolder) {
   } finally {
     setStatusBadge(false);
   }
+}
+
+/**
+ * Collects a flat list of all non-protected folders (excluding Inbox) in an account
+ * and sorts them deepest-first by path depth so leaf subfolders are evaluated and
+ * removed before their parent directories.
+ *
+ * @param {string} accountId
+ * @param {Object} inboxFolder
+ * @returns {Promise<Object[]>}
+ */
+async function collectDeepestNonProtectedFolders(accountId, inboxFolder) {
+  const account = await browser.accounts.get(accountId, true);
+  if (!account || !account.folders) return [];
+
+  const collected = [];
+
+  function walk(list, parentProtected) {
+    for (const f of list) {
+      const isProtected = parentProtected || isProtectedSpecialFolder(f);
+      if (!isProtected && f.type !== "inbox" && f.path !== inboxFolder.path) {
+        collected.push(f);
+      }
+      if (f.subFolders && f.subFolders.length > 0) {
+        walk(f.subFolders, isProtected);
+      }
+    }
+  }
+
+  walk(account.folders, false);
+
+  // Sort deepest folders first: more path segments first, then longer path string
+  return collected.sort((a, b) => {
+    const depthA = String(a.path || "").split("/").filter(Boolean).length;
+    const depthB = String(b.path || "").split("/").filter(Boolean).length;
+    if (depthB !== depthA) return depthB - depthA;
+    return String(b.path || "").length - String(a.path || "").length;
+  });
+}
+
+/**
+ * Deletes every empty non-protected folder in an account deepest-first.
+ * Retries passes up to 3 times so parent folders become eligible once children are removed.
+ *
+ * @param {string} accountId
+ * @param {Object} inboxFolder
+ * @returns {Promise<{ deletedCount: number, skippedNonEmpty: number }>}
+ */
+async function deleteEmptyFoldersDeepestFirst(accountId, inboxFolder) {
+  let deletedCount = 0;
+  let skippedNonEmpty = 0;
+
+  for (let pass = 0; pass < 3; pass++) {
+    let passDeleted = 0;
+    skippedNonEmpty = 0;
+    const candidates = await collectDeepestNonProtectedFolders(accountId, inboxFolder);
+    if (candidates.length === 0) break;
+
+    for (const folder of candidates) {
+      try {
+        const remainingMsgs = await getAllMessagesInFolder(folder);
+        const remainingSubs = await browser.folders.getSubFolders(folder, false);
+        if (remainingMsgs.length === 0 && remainingSubs.length === 0) {
+          await browser.folders.delete(folder);
+          deletedCount += 1;
+          passDeleted += 1;
+        } else if (remainingMsgs.length > 0) {
+          skippedNonEmpty += 1;
+        }
+      } catch (err) {
+        await reportIssue("Warning", folder.path, "Could not delete empty folder during unsort", err);
+      }
+    }
+
+    if (passDeleted === 0) break;
+    await yieldToEventLoop();
+  }
+
+  return { deletedCount, skippedNonEmpty };
 }
 
 // ============================================================================
