@@ -14,6 +14,7 @@
 const DEFAULT_SETTINGS = {
   minDomainCount: 2,
   minLocalPartCount: 2,
+  minNewFolderCount: 3,
   minSubjectCount: 3,
   maxFolderDepth: 3,
   yearSplitThreshold: 0,
@@ -120,6 +121,7 @@ async function renderAccountCheckboxes(selectedIds) {
 async function populateForm(settings) {
   document.getElementById("minDomainCount").value = settings.minDomainCount;
   document.getElementById("minLocalPartCount").value = settings.minLocalPartCount;
+  document.getElementById("minNewFolderCount").value = settings.minNewFolderCount ?? 3;
   document.getElementById("minSubjectCount").value = settings.minSubjectCount;
   document.getElementById("maxFolderDepth").value = settings.maxFolderDepth;
   document.getElementById("yearSplitThreshold").value = settings.yearSplitThreshold || 0;
@@ -165,6 +167,7 @@ function readForm() {
   return {
     minDomainCount: Math.max(1, parseInt(document.getElementById("minDomainCount").value, 10) || 2),
     minLocalPartCount: Math.max(1, parseInt(document.getElementById("minLocalPartCount").value, 10) || 2),
+    minNewFolderCount: Math.max(1, parseInt(document.getElementById("minNewFolderCount").value, 10) || 3),
     minSubjectCount: Math.max(2, parseInt(document.getElementById("minSubjectCount").value, 10) || 3),
     maxFolderDepth: Math.max(1, parseInt(document.getElementById("maxFolderDepth").value, 10) || 3),
     yearSplitThreshold: Math.max(0, parseInt(document.getElementById("yearSplitThreshold").value, 10) || 0),
