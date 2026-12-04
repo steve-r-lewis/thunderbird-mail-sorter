@@ -169,7 +169,7 @@
 <body>
   <div class="container">
     <div class="header-row">
-      <h1>Auto Hierarchical Sorter — Settings (v3.6.5)</h1>
+      <h1>Auto Hierarchical Sorter — Settings (v3.6.6)</h1>
       <div class="btn-group">
         <button id="dashboardBtn">Preview, Filter Exporter &amp; Log</button>
         <button id="helpBtn">User Guide &amp; Help</button>
@@ -189,6 +189,11 @@
           <label for="minLocalPartCount">Minimum Emails for Sender Subfolder (Pass 1B)</label>
           <input type="number" id="minLocalPartCount" min="1" max="100" />
           <small>Minimum messages for a local-part subfolder e.g. Me, Admin (default: 2).</small>
+        </div>
+        <div class="field">
+          <label for="minNewFolderCount">Minimum Emails for Any New Folder</label>
+          <input type="number" id="minNewFolderCount" min="1" max="100" />
+          <small>A brand or sender folder is only created once it would hold at least this many messages (default: 3). Smaller groups stay where they are; existing folders always receive their mail.</small>
         </div>
         <div class="field">
           <label for="minSubjectCount">Minimum Emails for Subject Topic Subfolder (Pass 2)</label>

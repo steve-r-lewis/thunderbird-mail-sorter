@@ -1,4 +1,17 @@
-# Auto Hierarchical Sorter v3.6.5
+# Auto Hierarchical Sorter v3.6.6
+
+## Release Notes (v3.6.6)
+
+Cleaner folder plan, from the 12K-message Dry-Run (1,053 new folders, 394 directly under Inbox):
+
+* **Minimum size for new folders:** new setting *Minimum Emails for Any New Folder* (default 3). Brand and sender groups smaller than this stay where they are; existing folders still receive their mail.
+* **Fewer duplicate folders:** a store name joins its brand ("3DMakerPro Official Store" -> 3dmakerpro), "get"/"try"/"join" domains join the brand (getpostman.com -> Postman), and a sender address named after another brand goes to that brand (firefox@mozilla.com -> Firefox).
+* **No "Autodesk/Autodesk":** mail from the brand's own address stays in the brand folder.
+* **Recognisable names:** domains that are ordinary or very short words keep their ending ("Service.gov.uk", "Judge.me"). A newsletter signed only "Matt" is named after its publication address instead.
+* **People, not mail providers:** Gmail, Hotmail, iCloud and similar senders are filed under the person ("Susan Chinnery"), not "Gmail/Susan-Chinnery".
+* **Better topic folders:** your own name and filler words (Hours, Chance, Going, Left, Read, Posted, Introducing, …) no longer become subject folders.
+* **No hi@/hello@ folders:** greeting addresses stay in the brand folder.
+* **Platform notifications go to the author:** "Live video with Mary L Trump now" from Substack goes to Mary L Trump.
 
 ## Release Notes (v3.6.5)
 - **Newsletters keep their own folder:** Mail sent through a newsletter or mailing platform (Substack, Beehiiv, Kajabi, Patreon and others) is filed under the author, e.g. `/Inbox/Grace Blakeley`, instead of a brand that happened to share one subject phrase (previously Grace Blakeley's newsletter landed under Amazon). A relay sender is now linked to another brand only when at least two of its emails, and at least half of them, point at that brand. A phrase that is just the sender's own name, or your own name in `To:`, no longer counts.
