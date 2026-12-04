@@ -1,5 +1,5 @@
 // ============================================================================
-// Auto Hierarchical Sorter, Inbox Unsort & Fine-Grained Remediation (v2.5.0)
+// Auto Hierarchical Sorter, Account-Wide Inbox Unsort & Remediation (v2.6.0)
 // ============================================================================
 
 const CONFIG = {
@@ -7,6 +7,16 @@ const CONFIG = {
   MIN_LOCAL_PART_COUNT: 2,  // Minimum emails for a local-part subfolder (e.g. "Me", "Admin")
   MIN_SUBJECT_COUNT: 3      // Minimum emails sharing a subject phrase to create a subfolder
 };
+
+// Special Thunderbird folder types and fallback names that must NEVER be touched
+const PROTECTED_FOLDER_TYPES = new Set([
+  "drafts", "sent", "junk", "trash", "templates", "outbox", "archives"
+]);
+
+const PROTECTED_FOLDER_NAMES = new Set([
+  "drafts", "sent", "sent items", "sent mail", "spam", "junk", "junk e-mail",
+  "deleted", "deleted items", "trash", "bin", "outbox", "templates", "archives"
+]);
 
 const MULTI_PART_TLDS = new Set([
   "co.uk", "org.uk", "ac.uk", "gov.uk", "me.uk", "net.uk",
@@ -42,8 +52,19 @@ const STOP_WORDS = new Set([
 
 let markedSourceFolder = null;
 
+function isProtectedSpecialFolder(folder) {
+  if (!folder) return true;
+  if (folder.type && PROTECTED_FOLDER_TYPES.has(folder.type.toLowerCase())) {
+    return true;
+  }
+  if (folder.name && PROTECTED_FOLDER_NAMES.has(folder.name.toLowerCase().trim())) {
+    return true;
+  }
+  return false;
+}
+
 // ============================================================================
-// Context Menus
+// Context Menus (Works on Both Top-Level Account Header & Any Folder)
 // ============================================================================
 
 browser.menus.create({
@@ -53,8 +74,8 @@ browser.menus.create({
 });
 
 browser.menus.create({
-  id: "unsort-domain-to-inbox",
-  title: "Unsort Domain Folder → Move All Mail to Inbox & Delete Empty Folders",
+  id: "unsort-to-inbox",
+  title: "Unsort All Subfolders → Move Mail to Inbox & Delete Empty Folders",
   contexts: ["folder_pane"]
 });
 
@@ -77,58 +98,62 @@ browser.menus.create({
   enabled: false
 });
 
-browser.menus.create({
-  id: "sep-2",
-  type: "separator",
-  contexts: ["folder_pane"]
-});
-
-browser.menus.create({
-  id: "rollback-keep-folders",
-  title: "Testing Rollback: Move All Subfolder Mail Here (Keep Empty Folders)",
-  contexts: ["folder_pane"]
-});
-
-browser.menus.create({
-  id: "rollback-delete-folders",
-  title: "Testing Rollback: Move All Subfolder Mail Here & Delete Empty Subfolders",
-  contexts: ["folder_pane"]
-});
-
 browser.menus.onClicked.addListener(async (info) => {
-  if (!info.selectedFolder) return;
-  const target = info.selectedFolder;
+  // Thunderbird provides info.selectedAccount when right-clicking the account header row,
+  // and info.selectedFolder when right-clicking a folder row.
+  const selectedAccount = info.selectedAccount;
+  const selectedFolder = info.selectedFolder;
+
+  if (!selectedAccount && !selectedFolder) return;
 
   if (info.menuItemId === "auto-sort-tree") {
-    console.log(`[AutoSorter] Starting hierarchical sort on "${target.name}" (${target.path})...`);
     try {
-      await runHierarchicalSort(target);
-      console.log(`[AutoSorter] Completed sort on "${target.name}".`);
+      const targetRoot = selectedFolder
+        ? selectedFolder
+        : await findAccountInbox(selectedAccount.id);
+
+      if (!targetRoot || isProtectedSpecialFolder(targetRoot)) {
+        console.warn("[AutoSorter] Cannot sort a protected special folder.");
+        return;
+      }
+
+      console.log(`[AutoSorter] Starting hierarchical sort on "${targetRoot.name}" (${targetRoot.path})...`);
+      await runHierarchicalSort(targetRoot);
+      console.log(`[AutoSorter] Completed sort on "${targetRoot.name}".`);
     } catch (err) {
       console.error("[AutoSorter] Error during sort:", err);
     }
-  } else if (info.menuItemId === "unsort-domain-to-inbox") {
-    console.log(`[AutoSorter] Unsorting "${target.name}" (${target.path}) back into account Inbox...`);
+  } else if (info.menuItemId === "unsort-to-inbox") {
     try {
-      await unsortDomainFolderToInbox(target);
-      console.log(`[AutoSorter] Completed unsort of "${target.name}".`);
+      if (selectedAccount) {
+        console.log(`[AutoSorter] Starting account-wide unsort for "${selectedAccount.name}"...`);
+        await unsortAccountToInbox(selectedAccount.id);
+      } else if (selectedFolder) {
+        console.log(`[AutoSorter] Starting folder unsort on "${selectedFolder.name}" (${selectedFolder.path})...`);
+        await unsortSubtreeToInbox(selectedFolder);
+      }
+      console.log("[AutoSorter] Unsort complete.");
     } catch (err) {
       console.error("[AutoSorter] Error during unsort:", err);
     }
-  } else if (info.menuItemId === "merge-mark-source") {
-    markedSourceFolder = target;
+  } else if (info.menuItemId === "merge-mark-source" && selectedFolder) {
+    if (isProtectedSpecialFolder(selectedFolder) || selectedFolder.type === "inbox") {
+      console.warn("[AutoSorter] Cannot mark Inbox or a special folder for merge.");
+      return;
+    }
+    markedSourceFolder = selectedFolder;
     await browser.menus.update("merge-into-target", {
-      title: `Remediation: Merge "${target.name}" Here & Delete Empty`,
+      title: `Remediation: Merge "${selectedFolder.name}" Here & Delete Empty`,
       enabled: true
     });
-    console.log(`[AutoSorter] Marked "${target.path}" for merge. Right-click destination folder next.`);
-  } else if (info.menuItemId === "merge-into-target" && markedSourceFolder) {
-    if (markedSourceFolder.path === target.path) {
+    console.log(`[AutoSorter] Marked "${selectedFolder.path}" for merge. Right-click destination folder next.`);
+  } else if (info.menuItemId === "merge-into-target" && markedSourceFolder && selectedFolder) {
+    if (markedSourceFolder.path === selectedFolder.path) {
       console.warn("[AutoSorter] Source and destination folders are identical.");
       return;
     }
     try {
-      await mergeFolderIntoTarget(markedSourceFolder, target);
+      await mergeFolderIntoTarget(markedSourceFolder, selectedFolder);
       markedSourceFolder = null;
       await browser.menus.update("merge-into-target", {
         title: "Remediation: Merge Marked Folder Here & Delete Empty",
@@ -137,15 +162,11 @@ browser.menus.onClicked.addListener(async (info) => {
     } catch (err) {
       console.error("[AutoSorter] Merge remediation failed:", err);
     }
-  } else if (info.menuItemId === "rollback-keep-folders") {
-    await rollbackSubtreeToRoot(target, false);
-  } else if (info.menuItemId === "rollback-delete-folders") {
-    await rollbackSubtreeToRoot(target, true);
   }
 });
 
 // ============================================================================
-// Inbox Unsort Utility (Moves All Mail in Domain & Subfolders -> Inbox, Prunes Empty)
+// Account & Subtree Unsort Utilities (Strictly Skips Drafts, Sent, Spam, Deleted)
 // ============================================================================
 
 async function findAccountInbox(accountId) {
@@ -166,27 +187,91 @@ async function findAccountInbox(accountId) {
   return searchFolders(account.folders);
 }
 
-async function unsortDomainFolderToInbox(domainFolder) {
-  if (domainFolder.type === "inbox") {
-    console.warn("[AutoSorter] Selected folder is already the Inbox; aborting unsort.");
-    return;
+// Collects all non-protected folders across an entire account (both under Inbox and top-level custom folders)
+async function collectSafeAccountFolders(accountId) {
+  const account = await browser.accounts.get(accountId, true);
+  if (!account || !account.folders) return [];
+
+  const safeFolders = [];
+
+  function walk(list, parentProtected) {
+    for (const f of list) {
+      const isProtected = parentProtected || isProtectedSpecialFolder(f);
+      if (!isProtected) {
+        safeFolders.push(f);
+      }
+      if (f.subFolders && f.subFolders.length > 0) {
+        walk(f.subFolders, isProtected);
+      }
+    }
   }
 
-  const inboxFolder = await findAccountInbox(domainFolder.accountId);
+  walk(account.folders, false);
+  return safeFolders;
+}
+
+// Collects non-protected folders inside a specific subtree
+async function collectSafeSubtree(rootFolder) {
+  if (isProtectedSpecialFolder(rootFolder)) return [];
+
+  const folders = [rootFolder];
+  const children = await browser.folders.getSubFolders(rootFolder, true);
+
+  function walk(list, parentProtected) {
+    for (const f of list) {
+      const isProtected = parentProtected || isProtectedSpecialFolder(f);
+      if (!isProtected) {
+        folders.push(f);
+      }
+      if (f.subFolders && f.subFolders.length > 0) {
+        walk(f.subFolders, isProtected);
+      }
+    }
+  }
+
+  walk(children, false);
+  return folders;
+}
+
+// Unsort an entire account (triggered by right-clicking e.g. "steve@themodulefactory.com (POP3)")
+async function unsortAccountToInbox(accountId) {
+  const inboxFolder = await findAccountInbox(accountId);
   if (!inboxFolder) {
-    console.error(`[AutoSorter] Could not locate Inbox for accountId "${domainFolder.accountId}".`);
+    console.error(`[AutoSorter] Could not locate Inbox for accountId "${accountId}".`);
     return;
   }
 
-  // Collect domainFolder and all nested subfolders; sort deepest first for safe deletion
-  const allTreeFolders = await collectSubtree(domainFolder);
-  const deepestFirst = [...allTreeFolders].sort((a, b) => b.path.length - a.path.length);
+  const allSafeFolders = await collectSafeAccountFolders(accountId);
+  await executeUnsortToInbox(allSafeFolders, inboxFolder);
+}
+
+// Unsort a specific folder or Inbox tree (triggered by right-clicking Inbox or any custom folder)
+async function unsortSubtreeToInbox(targetFolder) {
+  if (isProtectedSpecialFolder(targetFolder)) {
+    console.warn(`[AutoSorter] "${targetFolder.name}" is a protected folder and will not be touched.`);
+    return;
+  }
+
+  const inboxFolder = await findAccountInbox(targetFolder.accountId);
+  if (!inboxFolder) {
+    console.error(`[AutoSorter] Could not locate Inbox for accountId "${targetFolder.accountId}".`);
+    return;
+  }
+
+  const allSafeFolders = await collectSafeSubtree(targetFolder);
+  await executeUnsortToInbox(allSafeFolders, inboxFolder);
+}
+
+async function executeUnsortToInbox(candidateFolders, inboxFolder) {
+  // Exclude Inbox itself from moving/deleting, and sort deepest paths first
+  const deepestFirst = candidateFolders
+    .filter((f) => f.path !== inboxFolder.path && f.type !== "inbox" && !isProtectedSpecialFolder(f))
+    .sort((a, b) => b.path.length - a.path.length);
 
   let totalMoved = 0;
 
-  // 1. Move all messages from every subfolder and domainFolder itself back into Inbox
+  // 1. Move all messages from every non-protected folder back into Inbox
   for (const folder of deepestFirst) {
-    if (folder.path === inboxFolder.path) continue;
     const msgs = await getAllMessagesInFolder(folder);
     if (msgs.length > 0) {
       const ids = msgs.map((m) => m.id);
@@ -198,9 +283,11 @@ async function unsortDomainFolderToInbox(domainFolder) {
 
   console.log(`[AutoSorter] Unsort moved ${totalMoved} total messages into "${inboxFolder.path}".`);
 
-  // 2. Delete empty subfolders first, then delete domainFolder once completely empty
+  // 2. Delete empty subfolders deepest-first (never deletes Inbox or protected folders)
   for (const folder of deepestFirst) {
-    if (folder.type === "inbox" || folder.path === inboxFolder.path) continue;
+    if (folder.path === inboxFolder.path || folder.type === "inbox" || isProtectedSpecialFolder(folder)) {
+      continue;
+    }
     try {
       const remainingMsgs = await getAllMessagesInFolder(folder);
       const remainingSubs = await browser.folders.getSubFolders(folder, false);
@@ -221,6 +308,11 @@ async function unsortDomainFolderToInbox(domainFolder) {
 // ============================================================================
 
 async function mergeFolderIntoTarget(sourceFolder, destParentFolder) {
+  if (isProtectedSpecialFolder(sourceFolder) || sourceFolder.type === "inbox") {
+    console.warn("[AutoSorter] Cannot merge Inbox or a protected special folder.");
+    return;
+  }
+
   console.log(`[AutoSorter] Merging "${sourceFolder.path}" -> "${destParentFolder.path}"...`);
 
   const directMsgs = await getAllMessagesInFolder(sourceFolder);
@@ -231,6 +323,7 @@ async function mergeFolderIntoTarget(sourceFolder, destParentFolder) {
   async function mergeChildren(srcParent, dstParent) {
     const children = await browser.folders.getSubFolders(srcParent, false);
     for (const child of children) {
+      if (isProtectedSpecialFolder(child)) continue;
       const dstChild = await getOrCreateChildFolder(dstParent, child.name);
       const childMsgs = await getAllMessagesInFolder(child);
       if (childMsgs.length > 0) {
@@ -253,44 +346,6 @@ async function mergeFolderIntoTarget(sourceFolder, destParentFolder) {
   if (finalMsgs.length === 0 && finalSubs.length === 0) {
     await browser.folders.delete(sourceFolder);
     console.log(`[AutoSorter] Successfully merged and removed "${sourceFolder.name}".`);
-  }
-}
-
-// ============================================================================
-// Testing Rollback Utility
-// ============================================================================
-
-async function rollbackSubtreeToRoot(targetRootFolder, deleteEmptySubfolders) {
-  const allFolders = await collectSubtree(targetRootFolder);
-  const subFolders = allFolders
-    .filter((f) => f.path !== targetRootFolder.path)
-    .sort((a, b) => b.path.length - a.path.length);
-
-  let totalMoved = 0;
-
-  for (const sub of subFolders) {
-    const msgs = await getAllMessagesInFolder(sub);
-    if (msgs.length > 0) {
-      const ids = msgs.map((m) => m.id);
-      await browser.messages.move(ids, targetRootFolder);
-      totalMoved += ids.length;
-    }
-  }
-
-  console.log(`[AutoSorter] Rollback moved ${totalMoved} messages into "${targetRootFolder.name}".`);
-
-  if (deleteEmptySubfolders) {
-    for (const sub of subFolders) {
-      try {
-        const remainingMsgs = await getAllMessagesInFolder(sub);
-        const remainingChildren = await browser.folders.getSubFolders(sub, false);
-        if (remainingMsgs.length === 0 && remainingChildren.length === 0) {
-          await browser.folders.delete(sub);
-        }
-      } catch (err) {
-        console.warn(`[AutoSorter] Could not delete folder ${sub.path}:`, err);
-      }
-    }
   }
 }
 
@@ -593,22 +648,6 @@ async function getAllMessagesInFolder(folder) {
   return messages;
 }
 
-async function collectSubtree(rootFolder) {
-  const folders = [rootFolder];
-  const children = await browser.folders.getSubFolders(rootFolder, true);
-
-  function walk(list) {
-    for (const f of list) {
-      folders.push(f);
-      if (f.subFolders && f.subFolders.length > 0) {
-        walk(f.subFolders);
-      }
-    }
-  }
-  walk(children);
-  return folders;
-}
-
 async function getOrCreateChildFolder(parentFolder, targetName) {
   const children = await browser.folders.getSubFolders(parentFolder, false);
   const existing = children.find(
@@ -619,11 +658,11 @@ async function getOrCreateChildFolder(parentFolder, targetName) {
 }
 
 // ============================================================================
-// Main Hierarchical Sort Pipeline
+// Main Hierarchical Sort Pipeline (Respects Protected Folders)
 // ============================================================================
 
 async function runHierarchicalSort(targetRootFolder) {
-  const subtreeFolders = await collectSubtree(targetRootFolder);
+  const subtreeFolders = await collectSafeSubtree(targetRootFolder);
   const existingFolderBySkel = new Map();
 
   for (const f of subtreeFolders) {
