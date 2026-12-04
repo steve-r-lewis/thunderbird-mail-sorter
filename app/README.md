@@ -1,4 +1,4 @@
-# Auto Hierarchical Sorter v3.5.5
+# Auto Hierarchical Sorter v3.5.6
 
-## Release Notes (v3.5.5)
-- **Reusable `pruneEmptyBranches` & Standalone Context Menu Action:** Extracted a reusable leaf-to-root branch pruner (`pruneEmptyBranches`) that collapses nested empty folder chains from the deepest leaf inward while strictly protecting `Inbox`, `Drafts`, `Sent`, `Spam`, `Deleted`, and custom protected folders. Added a standalone **Prune Empty Folders (Leaf-to-Root)** right-click menu item on both account headers and folders.
+## Release Notes (v3.5.6)
+- **Use `folder.id` (`MailFolderId`) in Folder Deletion & Subfolder Lookup:** Passes `folder.id || folder` to `browser.folders.delete()` and `browser.folders.getSubFolders()` inside `pruneEmptyBranches` for compatibility with Thunderbird 121+ where `folders.delete()` requires a `MailFolderId`.

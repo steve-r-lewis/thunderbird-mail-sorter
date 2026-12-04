@@ -1,5 +1,5 @@
 /**
- * @fileoverview Background service script for Auto Hierarchical Sorter (v3.5.5).
+ * @fileoverview Background service script for Auto Hierarchical Sorter (v3.5.6).
  *
  * ============================================================================
  * ARCHITECTURE & STORAGE SCHEMA OVERVIEW (FOR HUMAN & MACHINE DEVELOPERS)
@@ -1256,15 +1256,16 @@ async function pruneEmptyBranches(accountId, scopeRootFolder = null, options = {
       if (virtualDeleted.has(folder.path)) continue;
 
       try {
+        const folderRef = folder.id || folder;
         const remainingMsgs = await getAllMessagesInFolder(folder);
         if (remainingMsgs.length > 0) continue;
 
-        const directSubs = await browser.folders.getSubFolders(folder, false);
+        const directSubs = await browser.folders.getSubFolders(folderRef, false);
         const activeSubs = directSubs.filter((sub) => !virtualDeleted.has(sub.path));
         if (activeSubs.length > 0) continue;
 
         if (!isDryRun) {
-          await browser.folders.delete(folder);
+          await browser.folders.delete(folderRef);
         }
         virtualDeleted.add(folder.path);
         prunedPaths.push(folder.path);
