@@ -1,5 +1,5 @@
 /**
- * @fileoverview Background service script for Auto Hierarchical Sorter (v3.5.6).
+ * @fileoverview Background service script for Auto Hierarchical Sorter (v3.5.7).
  *
  * ============================================================================
  * ARCHITECTURE & STORAGE SCHEMA OVERVIEW (FOR HUMAN & MACHINE DEVELOPERS)
@@ -1265,13 +1265,23 @@ async function pruneEmptyBranches(accountId, scopeRootFolder = null, options = {
         if (activeSubs.length > 0) continue;
 
         if (!isDryRun) {
-          await browser.folders.delete(folderRef);
+          // Try deleting by folder.id first (Thunderbird 121+), then fall back to the
+          // full folder object handle if Thunderbird expects a MailFolder instance.
+          try {
+            await browser.folders.delete(folder.id || folder);
+          } catch (idErr) {
+            if (folder.id) {
+              await browser.folders.delete(folder);
+            } else {
+              throw idErr;
+            }
+          }
         }
         virtualDeleted.add(folder.path);
         prunedPaths.push(folder.path);
         passDeleted += 1;
       } catch (err) {
-        await reportIssue("Warning", folder.path, "Could not prune empty folder", err);
+        await reportIssue("Warning", folder.path, `Could not prune empty folder (id=${folder.id || "none"})`, err);
       }
     }
 
