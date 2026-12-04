@@ -169,16 +169,16 @@
 <body>
   <div class="container">
     <div class="header-row">
-      <h1>Auto Hierarchical Sorter — Settings (v3.0.0)</h1>
+      <h1>Auto Hierarchical Sorter — Settings (v3.1.0)</h1>
       <div class="btn-group">
         <button id="dashboardBtn">Preview &amp; Activity Log</button>
         <button id="helpBtn">User Guide &amp; Help</button>
       </div>
     </div>
-    <p class="subtitle">Configure clustering thresholds, active-mail guards, year splitting, per-account auto-sort, and self-learning brand aliases.</p>
+    <p class="subtitle">Configure clustering thresholds, batch chunking, active-mail guards, year splitting, per-account auto-sort, and self-learning brand aliases.</p>
 
     <div class="card">
-      <h2>1. Clustering Thresholds &amp; Year Splitting</h2>
+      <h2>1. Clustering Thresholds, Year Splitting &amp; Performance</h2>
       <div class="grid-2">
         <div class="field">
           <label for="minDomainCount">Minimum Emails for Brand / Domain Folder</label>
@@ -204,6 +204,11 @@
           <label for="yearSplitThreshold">Split High-Volume Leaf Folders by Year (0 = Off)</label>
           <input type="number" id="yearSplitThreshold" min="0" max="5000" />
           <small>Creates 2024 / 2025 / 2026 subfolders when a leaf folder exceeds this count (e.g. 150).</small>
+        </div>
+        <div class="field">
+          <label for="moveBatchSize">POP3 / IMAP Move Batch Chunk Size</label>
+          <input type="number" id="moveBatchSize" min="25" max="2000" />
+          <small>Splits large moves into chunks of N messages so Thunderbird stays responsive (default: 250).</small>
         </div>
       </div>
     </div>
@@ -244,7 +249,7 @@
         <input type="checkbox" id="enableSubjectSplit" />
         <div>
           <label for="enableSubjectSplit">Enable Subject Topic Subfolders (Pass 2)</label>
-          <small>Clusters recurring subject phrases inside leaf folders into topic subfolders.</small>
+          <small>Clusters recurring subject phrases inside leaf folders into topic subfolders (hardened against order codes, dates &amp; generic verbs).</small>
         </div>
       </div>
       <div class="checkbox-row">

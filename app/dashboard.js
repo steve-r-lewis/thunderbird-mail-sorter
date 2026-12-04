@@ -21,7 +21,6 @@ async function renderDashboard() {
     undoBtn.textContent = "Undo Last Sort";
   }
 
-  // Render Dry-Run Preview
   const previewContainer = document.getElementById("previewContainer");
   const applyBtn = document.getElementById("applyPreviewBtn");
   const plan = data.lastDryRunPlan;
@@ -58,8 +57,8 @@ async function renderDashboard() {
       <table>
         <thead>
           <tr>
-            <th style="width:12%;">Stage</th>
-            <th style="width:38%;">Destination Folder</th>
+            <th style="width:14%;">Stage</th>
+            <th style="width:36%;">Destination Folder</th>
             <th style="width:10%;">Emails</th>
             <th>Sample Subjects</th>
           </tr>
@@ -72,7 +71,6 @@ async function renderDashboard() {
     previewContainer.innerHTML = `<p class="empty">No Dry-Run preview staged. Enable <strong>Dry-Run / Preview Mode</strong> in Settings and run Auto-Sort on any folder to inspect planned changes here.</p>`;
   }
 
-  // Render Activity History
   const historyContainer = document.getElementById("historyContainer");
   const logs = data.activityLog || [];
 

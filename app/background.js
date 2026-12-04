@@ -1,13 +1,13 @@
 // ============================================================================
-// Auto Hierarchical Sorter v3.0.0
-// Features:
-//   - Visual Dry-Run Preview & Staged Apply (dashboard.html)
-//   - Surgical Undo Last Sort (exact messageId -> originalFolderPath journal)
-//   - Active Mail Guards (Skip Unread, Skip Starred, Minimum Age in Days)
-//   - Self-Learning Remediation (auto-adds alias on Merge)
-//   - Per-Account Automatic Incoming Mail Sort
-//   - High-Volume Year Splitting (Pass 3)
-//   - Live Toolbar Status Badge & Popup (popup.html)
+// Auto Hierarchical Sorter v3.1.0
+// Enhancements in v3.1.0:
+//   1. Chunked POP3/IMAP message moves with live progress & event-loop yielding
+//   2. Hardened Subject Topic Extraction (strips hex hashes, order/invoice IDs,
+//      currency amounts, URLs, and generic relay boilerplate)
+//   3. Hardened Relay & Local-Part Resolution (ignores generic relay display
+//      names like "Zoom" / "Patreon" / "Eventbrite" during identity bridging,
+//      blocks machine-generated hex/UUID local-parts, and matches multi-word
+//      existing folders cleanly)
 // ============================================================================
 
 const DEFAULT_SETTINGS = {
@@ -16,6 +16,7 @@ const DEFAULT_SETTINGS = {
   minSubjectCount: 3,
   maxFolderDepth: 3,
   yearSplitThreshold: 0,
+  moveBatchSize: 250,
   skipUnread: false,
   skipStarred: true,
   minAgeDays: 0,
@@ -35,7 +36,7 @@ const DEFAULT_SETTINGS = {
     "zoom.us", "zohocalendar.com", "eventbrite.com", "eventbrite.co.uk",
     "calendly.com", "meetup.com", "webcollect.org.uk", "patreon.com",
     "substack.com", "beehiiv.com", "convertkit.com", "mailchi.mp",
-    "luma-mail.com", "lu.ma"
+    "luma-mail.com", "lu.ma", "amazonses.com", "sendgrid.net", "mailgun.org"
   ].join(", "),
   protectedFolders: [
     "Drafts", "Sent", "Spam", "Junk", "Deleted", "Trash", "Archives", "Templates", "Outbox"
@@ -50,7 +51,11 @@ const DEFAULT_SETTINGS = {
     "notification", "email", "message", "fwd", "re", "into", "out", "about",
     "now", "here", "today", "week", "month", "year", "order", "account", "hour",
     "reminder", "confirmed", "seat", "one", "day", "away", "kicking", "off", "excited",
-    "or", "our", "info", "admin", "support", "news", "newsletter", "team", "user"
+    "or", "our", "info", "admin", "support", "news", "newsletter", "team", "user",
+    "jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec",
+    "january", "february", "march", "april", "june", "july", "august", "september",
+    "october", "november", "december", "mon", "tue", "wed", "thu", "fri", "sat", "sun",
+    "europe", "london", "intl", "gmt", "bst", "utc", "est", "pst", "welcome", "hello", "dear"
   ].join(", ")
 };
 
@@ -61,6 +66,14 @@ const BUILTIN_PROTECTED_TYPES = new Set([
 const BUILTIN_PROTECTED_NAMES = new Set([
   "drafts", "sent", "sent items", "sent mail", "spam", "junk", "junk e-mail",
   "deleted", "deleted items", "trash", "bin", "outbox", "templates", "archives"
+]);
+
+// Generic display names emitted by relay platforms that should NOT be treated
+// as human hosts or unique organisation identifiers
+const GENERIC_RELAY_DISPLAY_NAMES = new Set([
+  "zoom", "zoom video communications", "zoom webinars", "zoho calendar", "zohocalendar",
+  "eventbrite", "calendly", "meetup", "patreon", "substack", "beehiiv", "mailchimp",
+  "luma", "webcollect", "no reply", "noreply", "do not reply", "donotreply", "notifications"
 ]);
 
 const MULTI_PART_TLDS = new Set([
@@ -83,6 +96,31 @@ function setStatusBadge(running, text = "") {
     browser.browserAction.setBadgeBackgroundColor({ color: "#0969da" });
   } else {
     browser.browserAction.setBadgeText({ text: "" });
+  }
+}
+
+// Yields briefly between chunks so Thunderbird's UI thread never freezes on large POP3 mbox moves
+function yieldToEventLoop() {
+  return new Promise((resolve) => setTimeout(resolve, 15));
+}
+
+// Moves an array of message IDs in bounded chunks with live progress updates
+async function moveMessagesInChunks(ids, destFolder, labelPrefix = "Moving") {
+  if (!ids || ids.length === 0) return;
+  const chunkSize = RUNTIME.moveBatchSize || 250;
+
+  if (ids.length <= chunkSize) {
+    await browser.messages.move(ids, destFolder);
+    return;
+  }
+
+  const total = ids.length;
+  for (let offset = 0; offset < total; offset += chunkSize) {
+    const chunk = ids.slice(offset, offset + chunkSize);
+    const done = Math.min(offset + chunk.length, total);
+    setStatusBadge(true, `${labelPrefix} ${destFolder.name} (${done}/${total})...`);
+    await browser.messages.move(chunk, destFolder);
+    await yieldToEventLoop();
   }
 }
 
@@ -122,6 +160,7 @@ function buildRuntimeConfig(rawSettings) {
     minSubjectCount: Math.max(2, Number(s.minSubjectCount) || 3),
     maxFolderDepth: Math.max(1, Number(s.maxFolderDepth) || 3),
     yearSplitThreshold: Math.max(0, Number(s.yearSplitThreshold) || 0),
+    moveBatchSize: Math.max(25, Number(s.moveBatchSize) || 250),
     skipUnread: Boolean(s.skipUnread),
     skipStarred: Boolean(s.skipStarred),
     minAgeDays: Math.max(0, Number(s.minAgeDays) || 0),
@@ -280,7 +319,6 @@ browser.runtime.onMessage.addListener(async (msg) => {
   }
 });
 
-// Live incoming mail auto-sort (respects per-account selection)
 browser.messages.onNewMailReceived.addListener(async (folder) => {
   if (!RUNTIME.autoSortIncoming || isRunning) return;
   if (folder.type !== "inbox") return;
@@ -366,7 +404,7 @@ browser.menus.onClicked.addListener(async (info) => {
 });
 
 // ============================================================================
-// Surgical Undo Last Sort (Exact Message -> Original Folder Restoration)
+// Surgical Undo Last Sort (Chunked Restoration)
 // ============================================================================
 
 async function findFolderByPath(accountId, targetPath) {
@@ -395,7 +433,6 @@ async function executeUndoLastSort() {
 
   setStatusBadge(true, "Undoing last sort...");
   try {
-    // Group message IDs by their original folder path
     const byOrigin = new Map();
     for (const item of journal.moves) {
       if (!byOrigin.has(item.fromPath)) byOrigin.set(item.fromPath, []);
@@ -406,12 +443,11 @@ async function executeUndoLastSort() {
     for (const [originPath, ids] of byOrigin.entries()) {
       const originFolder = await findFolderByPath(journal.accountId, originPath);
       if (originFolder) {
-        await browser.messages.move(ids, originFolder);
+        await moveMessagesInChunks(ids, originFolder, "Restoring");
         restoredCount += ids.length;
       }
     }
 
-    // Delete newly created folders from that run if they are now empty
     const createdPaths = (journal.createdPaths || []).sort((a, b) => b.length - a.length);
     for (const p of createdPaths) {
       const folderObj = await findFolderByPath(journal.accountId, p);
@@ -464,7 +500,7 @@ function passesActiveMailGuards(msg) {
 }
 
 // ============================================================================
-// Account & Subtree Unsort Utilities
+// Account & Subtree Unsort Utilities (Chunked Moves)
 // ============================================================================
 
 async function findAccountInbox(accountId) {
@@ -555,7 +591,7 @@ async function executeUnsortToInbox(candidateFolders, inboxFolder) {
       if (msgs.length > 0) {
         const ids = msgs.map((m) => m.id);
         if (!RUNTIME.dryRunMode) {
-          await browser.messages.move(ids, inboxFolder);
+          await moveMessagesInChunks(ids, inboxFolder, "Unsorting");
         }
         totalMoved += ids.length;
       }
@@ -606,7 +642,6 @@ async function recordLearnedAlias(sourceName, targetName) {
   const stored = await browser.storage.local.get({ customAliases: DEFAULT_SETTINGS.customAliases });
   const updated = `${stored.customAliases}\n${pattern} = ${targetName}`.trim();
   await browser.storage.local.set({ customAliases: updated });
-  console.log(`[AutoSorter] Self-learned alias: "${pattern} = ${targetName}"`);
 }
 
 async function mergeFolderIntoTarget(sourceFolder, destParentFolder) {
@@ -618,7 +653,7 @@ async function mergeFolderIntoTarget(sourceFolder, destParentFolder) {
     let movedCount = directMsgs.length;
 
     if (directMsgs.length > 0 && !RUNTIME.dryRunMode) {
-      await browser.messages.move(directMsgs.map((m) => m.id), destParentFolder);
+      await moveMessagesInChunks(directMsgs.map((m) => m.id), destParentFolder, "Merging");
     }
 
     async function mergeChildren(srcParent, dstParent) {
@@ -631,7 +666,7 @@ async function mergeFolderIntoTarget(sourceFolder, destParentFolder) {
 
         const dstChild = await getOrCreateChildFolder(dstParent, child.name);
         if (childMsgs.length > 0) {
-          await browser.messages.move(childMsgs.map((m) => m.id), dstChild);
+          await moveMessagesInChunks(childMsgs.map((m) => m.id), dstChild, "Merging");
         }
         await mergeChildren(child, dstChild);
 
@@ -665,7 +700,7 @@ async function mergeFolderIntoTarget(sourceFolder, destParentFolder) {
 }
 
 // ============================================================================
-// Domain, Display Name & Alias Canonicalization Helpers
+// Hardened Domain, Display Name, Local-Part & Alias Helpers
 // ============================================================================
 
 function getDomainSkeleton(rawName) {
@@ -707,6 +742,18 @@ function areRelatedBrands(skelA, skelB) {
   return false;
 }
 
+// Rejects machine-generated hash/UUID local-parts (e.g. "b7f92a8c1e", "reply-88219a")
+function isMachineGeneratedLocalPart(cleanLocal) {
+  if (!cleanLocal || cleanLocal.length < 2) return true;
+  if (cleanLocal.length > 24) return true;
+  // Pure hex strings >= 6 chars
+  if (/^[0-9a-f]{6,}$/i.test(cleanLocal)) return true;
+  // High digit density (more than 35% digits)
+  const digitCount = (cleanLocal.match(/\d/g) || []).length;
+  if (digitCount / cleanLocal.length > 0.35) return true;
+  return false;
+}
+
 function formatTitleTokens(raw) {
   return raw
     .split(/[._\s-]+/)
@@ -729,6 +776,14 @@ function extractDisplayName(headerStr) {
   const name = match[1].trim();
   if (!name || name.includes("@")) return null;
   return formatCleanFolderTitle(name);
+}
+
+function isGenericRelayDisplay(name) {
+  if (!name) return true;
+  const lower = name.toLowerCase().trim();
+  if (GENERIC_RELAY_DISPLAY_NAMES.has(lower)) return true;
+  if (RUNTIME.stopWords.has(lower)) return true;
+  return false;
 }
 
 function isPlatformRelay(fullDomain) {
@@ -787,9 +842,11 @@ function parseAuthorAddress(author) {
     .replace(/[._-]*\d+$/, "")
     .trim();
 
-  const localPart = cleanLocal && !RUNTIME.ignoredLocalParts.has(cleanLocal)
-    ? formatTitleTokens(cleanLocal)
-    : null;
+  const validLocal = cleanLocal
+    && !RUNTIME.ignoredLocalParts.has(cleanLocal)
+    && !isMachineGeneratedLocalPart(cleanLocal);
+
+  const localPart = validLocal ? formatTitleTokens(cleanLocal) : null;
 
   return {
     brand,
@@ -800,21 +857,41 @@ function parseAuthorAddress(author) {
 }
 
 // ============================================================================
-// Subject Topic Extraction
+// Hardened Subject Topic Extraction (Filters Order IDs, Hashes, Currency, Dates)
 // ============================================================================
+
+function isNoisyTopicToken(word) {
+  const lower = word.toLowerCase();
+  if (word.length < 3 || word.length > 26) return true;
+  if (RUNTIME.stopWords.has(lower)) return true;
+  // Reject tokens containing digits or currency symbols (e.g. "101", "v2", "99gbp")
+  if (/[0-9$£€¥%]/.test(word)) return true;
+  // Reject pure hex codes or uppercase tracking abbreviations >= 5 chars (e.g. "ABCDEF", "XYZ12")
+  if (/^[0-9a-f]{5,}$/i.test(word)) return true;
+  // Reject ordinal dates (1st, 2nd, 3rd, 24th)
+  if (/^\d+(st|nd|rd|th)$/i.test(lower)) return true;
+  return false;
+}
 
 function extractCandidateTopics(subject) {
   if (!subject) return [];
   const cleaned = subject
-    .replace(/^(re|fwd|fw):\s*/gi, "")
+    // Strip Re:, Fwd:, FW:, [EXTERNAL], [SPAM], etc.
+    .replace(/^((re|fwd|fw)\s*:\s*)+/gi, "")
     .replace(/\[[^\]]+\]/g, " ")
-    .replace(/[0-9#]+/g, " ")
+    // Strip URLs
+    .replace(/https?:\/\/\S+/gi, " ")
+    // Strip reference/order/invoice numbers (#12345, INV-2026-01, PO1234)
+    .replace(/\b(inv|ord|ref|id|no|case|ticket)[-_#:\s]*[a-z0-9-]+\b/gi, " ")
+    .replace(/[#@]\S+/g, " ")
+    // Strip currency amounts (£49.99, $100, €25)
+    .replace(/[$£€¥]\s*[0-9.,]+/g, " ")
     .replace(/[^\w\s-]/g, " ")
     .trim();
 
   const words = cleaned
     .split(/\s+/)
-    .filter((w) => w.length >= 3 && !RUNTIME.stopWords.has(w.toLowerCase()));
+    .filter((w) => !isNoisyTopicToken(w));
 
   const candidates = new Set();
 
@@ -823,6 +900,8 @@ function extractCandidateTopics(subject) {
   }
 
   for (let i = 0; i < words.length - 1; i++) {
+    // Avoid duplicate-word phrases like "Steve Steve"
+    if (words[i].toLowerCase() === words[i + 1].toLowerCase()) continue;
     const phrase = `${words[i]} ${words[i + 1]}`
       .split(" ")
       .map((w) => w.charAt(0).toUpperCase() + w.slice(1).toLowerCase())
@@ -859,7 +938,7 @@ function buildIdentityGraph(allMessages, existingFolderBySkel) {
       }
     }
 
-    if (parsed.displayName) {
+    if (parsed.displayName && !isGenericRelayDisplay(parsed.displayName)) {
       const dispKey = parsed.displayName.toLowerCase();
       if (dispKey !== resolvedBrand.toLowerCase()) {
         displayToBrand.set(dispKey, resolvedBrand);
@@ -884,11 +963,15 @@ function buildIdentityGraph(allMessages, existingFolderBySkel) {
   for (const msg of allMessages) {
     const parsed = parseAuthorAddress(msg.author || "");
     if (!parsed || !isPlatformRelay(parsed.fullDomain) || !parsed.displayName) continue;
+    if (isGenericRelayDisplay(parsed.displayName)) continue;
 
     const dispKey = parsed.displayName.toLowerCase();
     if (displayToBrand.has(dispKey)) continue;
 
-    const recipientNames = (msg.recipients || []).map(extractDisplayName).filter(Boolean);
+    const recipientNames = (msg.recipients || [])
+      .map(extractDisplayName)
+      .filter((n) => n && !isGenericRelayDisplay(n));
+
     for (const recName of recipientNames) {
       const recSkel = getDomainSkeleton(recName);
       for (const [exSkel, folderObj] of existingFolderBySkel.entries()) {
@@ -918,7 +1001,7 @@ function resolveMessageIdentity(msg, parsed, existingFolderBySkel, identityGraph
   const aliasTarget = matchCustomAlias(msg, parsed);
   if (aliasTarget) {
     const fromDisp = parsed.displayName;
-    const subSender = fromDisp && fromDisp.toLowerCase() !== aliasTarget.toLowerCase()
+    const subSender = fromDisp && !isGenericRelayDisplay(fromDisp) && fromDisp.toLowerCase() !== aliasTarget.toLowerCase()
       ? formatTitleTokens(fromDisp)
       : parsed.localPart;
     return { brand: aliasTarget, localPart: subSender };
@@ -932,8 +1015,9 @@ function resolveMessageIdentity(msg, parsed, existingFolderBySkel, identityGraph
 
   const fromDisp = parsed.displayName;
   const fromKey = fromDisp ? fromDisp.toLowerCase() : null;
+  const usableFromDisp = fromDisp && !isGenericRelayDisplay(fromDisp);
 
-  if (fromKey && displayToBrand.has(fromKey)) {
+  if (usableFromDisp && displayToBrand.has(fromKey)) {
     const orgName = displayToBrand.get(fromKey);
     const subSender = fromKey !== orgName.toLowerCase() ? formatTitleTokens(fromDisp) : null;
     return { brand: orgName, localPart: subSender };
@@ -943,7 +1027,7 @@ function resolveMessageIdentity(msg, parsed, existingFolderBySkel, identityGraph
     const pKey = phrase.toLowerCase();
     if (subjectPhraseToBrand.has(pKey)) {
       const orgName = subjectPhraseToBrand.get(pKey);
-      const subSender = fromKey && fromKey !== orgName.toLowerCase()
+      const subSender = usableFromDisp && fromKey !== orgName.toLowerCase()
         ? formatTitleTokens(fromDisp)
         : null;
       return { brand: orgName, localPart: subSender };
@@ -951,15 +1035,15 @@ function resolveMessageIdentity(msg, parsed, existingFolderBySkel, identityGraph
   }
 
   const candidateNames = [
-    fromDisp,
-    ...(msg.recipients || []).map(extractDisplayName)
+    usableFromDisp ? fromDisp : null,
+    ...(msg.recipients || []).map(extractDisplayName).filter((n) => n && !isGenericRelayDisplay(n))
   ].filter(Boolean);
 
   for (const cand of candidateNames) {
     const candSkel = getDomainSkeleton(cand);
     for (const [exSkel, folderObj] of existingFolderBySkel.entries()) {
       if (areRelatedBrands(candSkel, exSkel)) {
-        const subSender = fromKey && fromKey !== folderObj.name.toLowerCase()
+        const subSender = usableFromDisp && fromKey !== folderObj.name.toLowerCase()
           ? formatTitleTokens(fromDisp)
           : null;
         return { brand: folderObj.name, localPart: subSender };
@@ -967,7 +1051,7 @@ function resolveMessageIdentity(msg, parsed, existingFolderBySkel, identityGraph
     }
   }
 
-  if (fromDisp && !RUNTIME.stopWords.has(fromKey)) {
+  if (usableFromDisp) {
     return { brand: fromDisp, localPart: null };
   }
 
@@ -1042,7 +1126,6 @@ async function runHierarchicalSort(targetRootFolder, options = {}) {
       rawMessages.push(...msgs);
     }
 
-    // Apply Active Mail Guards (Skip Unread, Skip Starred, Minimum Age)
     const allMessages = [];
     let skippedGuardCount = 0;
     for (const msg of rawMessages) {
@@ -1111,9 +1194,9 @@ async function runHierarchicalSort(targetRootFolder, options = {}) {
     }
 
     // ========================================================================
-    // PASS 1B: Local-Part / Relay Sender Sub-Clustering & Batched Moves
+    // PASS 1B: Local-Part / Relay Sender Sub-Clustering & Chunked Moves
     // ========================================================================
-    const movePlan = new Map(); // folderPath -> { folder, msgs: [] }
+    const movePlan = new Map();
     const foldersForSubjectPass = new Map();
     foldersForSubjectPass.set(targetRootFolder.path, targetRootFolder);
 
@@ -1200,7 +1283,7 @@ async function runHierarchicalSort(targetRootFolder, options = {}) {
         for (const m of msgs) {
           undoMoves.push({ id: m.id, fromPath: m.folder.path });
         }
-        await browser.messages.move(msgs.map((m) => m.id), folder);
+        await moveMessagesInChunks(msgs.map((m) => m.id), folder, "Sorting");
       }
     }
 
@@ -1255,7 +1338,7 @@ async function runHierarchicalSort(targetRootFolder, options = {}) {
               const m = msgById.get(id);
               if (m) undoMoves.push({ id: m.id, fromPath: m.folder.path });
             }
-            await browser.messages.move(remainingIds, topicSubfolder);
+            await moveMessagesInChunks(remainingIds, topicSubfolder, "Sorting");
           }
           remainingIds.forEach((id) => movedInPass2.add(id));
         }
@@ -1300,7 +1383,7 @@ async function runHierarchicalSort(targetRootFolder, options = {}) {
               for (const m of yrMsgs) {
                 undoMoves.push({ id: m.id, fromPath: m.folder.path });
               }
-              await browser.messages.move(yrMsgs.map((m) => m.id), yrFolder);
+              await moveMessagesInChunks(yrMsgs.map((m) => m.id), yrFolder, "Year-splitting");
             }
           }
         }

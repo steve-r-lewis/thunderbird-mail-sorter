@@ -74,19 +74,6 @@
       padding: 1px 5px;
       font-size: 12.5px;
     }
-    table {
-      width: 100%;
-      border-collapse: collapse;
-      margin: 10px 0;
-      font-size: 13px;
-    }
-    th, td {
-      text-align: left;
-      padding: 8px 10px;
-      border: 1px solid var(--border);
-      vertical-align: top;
-    }
-    th { background: var(--code-bg); font-weight: 600; }
     .callout {
       background: var(--warn-bg);
       border-left: 4px solid var(--warn-border);
@@ -111,23 +98,23 @@
     <header>
       <div>
         <h1>Auto Hierarchical Sorter — User Guide &amp; Help</h1>
-        <span style="color: var(--muted); font-size: 13px;">Zero-configuration recursive email organisation for Thunderbird</span>
+        <span style="color: var(--muted); font-size: 13px;">Chunked, zero-configuration recursive email organisation for Thunderbird</span>
       </div>
       <div>
-        <span class="badge">v3.0.0</span>
+        <span class="badge">v3.1.0</span>
         <button id="openDashboardBtn" style="margin-left:8px;">Preview &amp; Activity Log</button>
         <button id="openSettingsBtn" style="margin-left:6px;">Open Settings</button>
       </div>
     </header>
 
     <section class="card">
-      <h2>1. Multi-Pass Sorting Pipeline &amp; Year Splitting</h2>
+      <h2>1. Multi-Pass Sorting Pipeline &amp; Chunked POP3 Performance</h2>
       <ol>
         <li><strong>Subtree Taxonomy Indexing:</strong> Scans existing nested folders first so curated hierarchies (e.g., <code>Screwfix/Electricfix</code>) are respected automatically.</li>
-        <li><strong>Pass 1A — Canonical Domain &amp; Alias Grouping:</strong> Groups emails by custom brand alias, subject-bridged platform relay, or normalized root domain (merging <code>.uk</code> / <code>.co.uk</code> and near-matches).</li>
-        <li><strong>Pass 1B — Sender / Local-Part Subfolders:</strong> Splits multi-mailbox domains (such as <code>me@</code> and <code>admin@</code>) into subfolders.</li>
-        <li><strong>Pass 2 — Subject Topic Clustering:</strong> Groups repeating 1- and 2-word subject phrases inside leaf folders into topic subfolders.</li>
-        <li><strong>Pass 3 — Optional Year Splitting:</strong> When enabled in Settings, subdivides high-volume leaf folders exceeding your threshold into <code>2024</code>, <code>2025</code>, <code>2026</code> subfolders.</li>
+        <li><strong>Pass 1A — Canonical Domain, Relay &amp; Alias Grouping:</strong> Groups emails by custom brand alias, subject-bridged platform relay (filtering out generic relay display names like <code>Zoom</code> or <code>Zoho Calendar</code>), or normalized root domain.</li>
+        <li><strong>Pass 1B — Sender / Local-Part Subfolders:</strong> Splits multi-mailbox domains (such as <code>me@</code> and <code>admin@</code>) into subfolders while filtering out machine-generated hash local-parts.</li>
+        <li><strong>Pass 2 — Hardened Subject Topic Clustering:</strong> Strips order IDs, tracking hashes, currencies, and month/timezone noise before clustering repeating 1- and 2-word subject phrases into topic subfolders.</li>
+        <li><strong>Pass 3 — Optional Year Splitting &amp; Chunked Moves:</strong> Subdivides high-volume leaf folders into year subfolders and moves large batches in configurable chunks (default: 250 messages per step) so Thunderbird stays responsive.</li>
       </ol>
     </section>
 
@@ -136,14 +123,14 @@
       <ul>
         <li><strong>Visual Dry-Run Preview:</strong> Enable <em>Dry-Run / Preview Mode</em> in Settings and run Auto-Sort. A visual Preview &amp; Activity Log tab opens showing every planned folder creation and message move, with a one-click <strong>Apply These Changes Now</strong> button.</li>
         <li><strong>Undo Last Sort:</strong> Click the toolbar icon (or open the Preview &amp; Activity Log tab) and click <strong>Undo Last Sort</strong> to revert every message from the last sort pass back to its exact original folder.</li>
-        <li><strong>Self-Learning Remediation:</strong> When you use <em>Remediation: Mark Folder to Merge Into Another...</em> followed by <em>Merge Marked Folder Here &amp; Delete Empty</em>, the add-on automatically adds <code>source = Target</code> to your Custom Brand Aliases so future runs route directly to the target folder.</li>
+        <li><strong>Self-Learning Remediation:</strong> When you use <em>Remediation: Mark Folder to Merge Into Another...</em> followed by <em>Merge Marked Folder Here &amp; Delete Empty</em>, the add-on automatically adds <code>source = Target</code> to your Custom Brand Aliases.</li>
       </ul>
     </section>
 
     <section class="card">
       <h2>3. Active Mail Guards &amp; Per-Account Auto-Sort</h2>
       <ul>
-        <li><strong>Active Mail Guards:</strong> Use <em>Skip Unread Messages</em>, <em>Skip Starred Messages</em>, and <em>Minimum Message Age (Days)</em> in Settings to keep new or flagged emails visible in your Inbox until you finish dealing with them.</li>
+        <li><strong>Active Mail Guards:</strong> Use <em>Skip Unread Messages</em>, <em>Skip Starred Messages</em>, and <em>Minimum Message Age (Days)</em> in Settings to keep new or flagged emails visible in your Inbox.</li>
         <li><strong>Per-Account Auto-Sort:</strong> Enable <em>Automatic Sorting When New Mail Arrives</em> and tick specific POP3/IMAP accounts in Settings so only chosen accounts sort automatically on mail fetch.</li>
       </ul>
       <div class="callout">

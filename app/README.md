@@ -1,10 +1,6 @@
-# Auto Hierarchical Sorter v3.0.0
+# Auto Hierarchical Sorter v3.1.0
 
-## New in v3.0.0
-1. **Visual Dry-Run Preview & Activity Log (`dashboard.html`):** Running Auto-Sort with Dry-Run Mode enabled opens a clean preview table of every planned folder and message batch with a one-click **Apply These Changes Now** button.
-2. **Surgical Undo Last Sort:** Reverts all messages from the last sort pass back to their exact original folders and removes newly created empty folders.
-3. **Active Mail Guards:** Optional *Skip Unread Messages*, *Skip Starred Messages*, and *Minimum Message Age (Days)* keep active correspondence visible in your Inbox.
-4. **Self-Learning Remediation:** Two-click folder merges automatically append `source = Target` to your Custom Brand Aliases.
-5. **Per-Account Incoming Auto-Sort:** Choose which accounts sort automatically on mail fetch.
-6. **High-Volume Year Splitting (Pass 3):** Automatically subdivides leaf folders exceeding a configurable message count into `2024`, `2025`, `2026` subfolders.
-7. **Toolbar Status Popup (`popup.html`):** Shows live progress badges and provides one-click access to Preview & Activity Log, Undo, Settings, and Help.
+## Hardening & Performance Enhancements in v3.1.0
+1. **Chunked POP3/IMAP Move Execution (`moveMessagesInChunks`):** Splits large batch moves across Sorting, Unsorting, Merging, and Undo into configurable chunks (default: 250 messages per step) with live toolbar status updates and event-loop yields so Thunderbird remains responsive on multi-thousand-message `mbox` folders.
+2. **Hardened Subject Topic Extraction:** Strips `Re:`/`Fwd:` chains, bracketed tags, URLs, invoice/order reference codes (`INV-`, `ORD-`, `#1234`), currency values, ordinal dates (`1st`, `24th`), hex hashes, and duplicate-word phrases (`Steve Steve`) so subject subfolders stay clean and meaningful.
+3. **Hardened Relay & Local-Part Filtering:** Rejects machine-generated hex/UUID local-parts and ignores generic relay platform display names (`Zoom`, `Zoho Calendar`, `Eventbrite`, `Patreon`, `Substack`) during identity resolution.

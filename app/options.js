@@ -4,6 +4,7 @@ const DEFAULT_SETTINGS = {
   minSubjectCount: 3,
   maxFolderDepth: 3,
   yearSplitThreshold: 0,
+  moveBatchSize: 250,
   skipUnread: false,
   skipStarred: true,
   minAgeDays: 0,
@@ -23,7 +24,7 @@ const DEFAULT_SETTINGS = {
     "zoom.us", "zohocalendar.com", "eventbrite.com", "eventbrite.co.uk",
     "calendly.com", "meetup.com", "webcollect.org.uk", "patreon.com",
     "substack.com", "beehiiv.com", "convertkit.com", "mailchi.mp",
-    "luma-mail.com", "lu.ma"
+    "luma-mail.com", "lu.ma", "amazonses.com", "sendgrid.net", "mailgun.org"
   ].join(", "),
   protectedFolders: [
     "Drafts", "Sent", "Spam", "Junk", "Deleted", "Trash", "Archives", "Templates", "Outbox"
@@ -38,7 +39,11 @@ const DEFAULT_SETTINGS = {
     "notification", "email", "message", "fwd", "re", "into", "out", "about",
     "now", "here", "today", "week", "month", "year", "order", "account", "hour",
     "reminder", "confirmed", "seat", "one", "day", "away", "kicking", "off", "excited",
-    "or", "our", "info", "admin", "support", "news", "newsletter", "team", "user"
+    "or", "our", "info", "admin", "support", "news", "newsletter", "team", "user",
+    "jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec",
+    "january", "february", "march", "april", "june", "july", "august", "september",
+    "october", "november", "december", "mon", "tue", "wed", "thu", "fri", "sat", "sun",
+    "europe", "london", "intl", "gmt", "bst", "utc", "est", "pst", "welcome", "hello", "dear"
   ].join(", ")
 };
 
@@ -83,6 +88,7 @@ async function populateForm(settings) {
   document.getElementById("minSubjectCount").value = settings.minSubjectCount;
   document.getElementById("maxFolderDepth").value = settings.maxFolderDepth;
   document.getElementById("yearSplitThreshold").value = settings.yearSplitThreshold || 0;
+  document.getElementById("moveBatchSize").value = settings.moveBatchSize || 250;
 
   document.getElementById("skipUnread").checked = Boolean(settings.skipUnread);
   document.getElementById("skipStarred").checked = Boolean(settings.skipStarred);
@@ -114,6 +120,7 @@ function readForm() {
     minSubjectCount: Math.max(2, parseInt(document.getElementById("minSubjectCount").value, 10) || 3),
     maxFolderDepth: Math.max(1, parseInt(document.getElementById("maxFolderDepth").value, 10) || 3),
     yearSplitThreshold: Math.max(0, parseInt(document.getElementById("yearSplitThreshold").value, 10) || 0),
+    moveBatchSize: Math.max(25, parseInt(document.getElementById("moveBatchSize").value, 10) || 250),
     skipUnread: document.getElementById("skipUnread").checked,
     skipStarred: document.getElementById("skipStarred").checked,
     minAgeDays: Math.max(0, parseInt(document.getElementById("minAgeDays").value, 10) || 0),
