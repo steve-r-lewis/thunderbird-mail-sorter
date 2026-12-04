@@ -213,6 +213,74 @@ async function renderFilterExporter(candidates, rootPath) {
   `;
 }
 
+const RUN_STATUS_TEXT = {
+  "completed": ["Completed", "pill new"],
+  "completed-with-problems": ["Completed with problems", "pill warning"],
+  "aborted": ["Stopped before moving anything", "pill error"],
+  "failed": ["Failed part-way", "pill error"],
+  "running": ["Running (or interrupted)", "pill warning"]
+};
+
+/**
+ * Renders `lastRunReport` (written by `runHierarchicalSort`) as the Last Run Report card.
+ * @param {Object|null} report
+ */
+function renderRunReport(report) {
+  const container = document.getElementById("runReportContainer");
+  if (!report) {
+    container.innerHTML = `<p class="empty">No run yet. Run Auto-Sort (Dry-Run first is recommended) to see a full report here.</p>`;
+    return;
+  }
+  const c = report.counts || {};
+  const [statusText, statusClass] = RUN_STATUS_TEXT[report.status] || [report.status, "pill"];
+  const secs = (ms) => (ms === undefined ? "—" : `${(ms / 1000).toFixed(1)}s`);
+  const d = report.durationsMs || {};
+  const stat = (val, lbl) => `<div class="stat"><div class="stat-val">${val ?? 0}</div><div class="stat-lbl">${lbl}</div></div>`;
+  const list = (items) => items.map((t) => `<li>${escapeHtml(t)}</li>`).join("");
+
+  const stageRows = Object.entries(c.plannedByStage || {})
+    .map(([stage, n]) => `<span class="pill">${escapeHtml(stage)}: ${n}</span>`).join(" ");
+
+  const checks = (report.checks || [])
+    .map((ch) => `<li><span class="${ch.ok ? "pill new" : "pill error"}">${ch.ok ? "OK" : "FAILED"}</span> ${escapeHtml(ch.name)} — ${escapeHtml(ch.detail || "")}</li>`)
+    .join("");
+
+  const failures = (report.createFailures || [])
+    .map((f) => `<tr><td><code>${escapeHtml(f.path)}</code></td><td>${escapeHtml(f.error || "")}</td></tr>`).join("");
+
+  container.innerHTML = `
+    <div class="banner">
+      <div>
+        <span class="${statusClass}">${escapeHtml(statusText)}</span>
+        <strong>${report.mode === "dry-run" ? "Dry-Run" : "Live run"}</strong> of <code>${escapeHtml(report.rootPath)}</code>
+        <span style="color:#59636e; font-size:12px;">(${new Date(report.timestamp).toLocaleString()})</span>
+        ${report.error ? `<div style="margin-top:6px;"><strong>${report.stage ? `During “${escapeHtml(report.stage)}”: ` : ""}</strong>${escapeHtml(report.error)}</div>` : ""}
+      </div>
+    </div>
+    <div class="stats-grid">
+      ${stat(c.messagesScanned, "Messages Scanned")}
+      ${stat(c.plannedMoves, "Planned Moves")}
+      ${stat(c.newFoldersPlanned, "New Folders Planned")}
+      ${report.mode === "live" ? stat(c.moved, "Moved") : ""}
+      ${report.mode === "live" ? stat(c.foldersCreated, "Folders Created") : ""}
+      ${report.mode === "live" ? stat(c.folderCreateFailures, "Folders Refused") : ""}
+      ${report.mode === "live" ? stat(c.moveFailed, "Move Failures") : ""}
+      ${stat(c.guardSkipped, "Skipped by Guards")}
+    </div>
+    <p style="font-size:13px;">${stageRows || ""}
+      ${c.deferredByCap ? ` <span class="pill warning">${c.deferredByCap} deferred by Max Messages Per Run</span>` : ""}
+      ${c.fallbackMessages ? ` <span class="pill warning">${c.fallbackMessages} sent to a parent folder</span>` : ""}
+      ${c.leftInPlace ? ` <span class="pill warning">${c.leftInPlace} left in place</span>` : ""}
+      ${report.mode === "live" ? ` <span class="pill">${c.undoEntries || 0} undoable</span>` : ""}
+    </p>
+    <p style="font-size:12px; color:#59636e;">Time: scan ${secs(d.scan)}, plan ${secs(d.plan)}${report.mode === "live" ? `, check ${secs(d.check)}, create ${secs(d.create)}, move ${secs(d.move)}` : ""}</p>
+    ${checks ? `<h3 style="font-size:14px;">Checks</h3><ul>${checks}</ul>` : ""}
+    ${(report.warnings || []).length ? `<h3 style="font-size:14px;">Warnings</h3><ul>${list(report.warnings)}</ul>` : ""}
+    ${failures ? `<details><summary style="cursor:pointer; font-weight:600;">Folders Thunderbird refused (${(report.createFailures || []).length})</summary><table><thead><tr><th>Folder</th><th>Error</th></tr></thead><tbody>${failures}</tbody></table></details>` : ""}
+    ${(report.newFolders || []).length ? `<details><summary style="cursor:pointer; font-weight:600;">New folders ${report.mode === "dry-run" ? "this run would create" : "planned"} (${c.newFoldersPlanned})</summary><ul style="columns:2; font-size:12px;">${list(report.newFolders)}</ul></details>` : ""}
+  `;
+}
+
 /**
  * Loads persisted preview plans, filter candidates, undo journal, and activity logs
  * from `browser.storage.local` and renders all dashboard sections.
@@ -224,8 +292,11 @@ async function renderDashboard() {
     lastFilterCandidates: null,
     activityLog: [],
     lastUndoJournal: null,
-    lastIssue: null
+    lastIssue: null,
+    lastRunReport: null
   });
+
+  renderRunReport(data.lastRunReport);
 
   const issueBanner = document.getElementById("issueBanner");
   const issueTitle = document.getElementById("issueTitle");
@@ -423,7 +494,7 @@ document.getElementById("undoBtn").addEventListener("click", async () => {
 });
 
 document.getElementById("clearLogBtn").addEventListener("click", async () => {
-  await browser.storage.local.set({ activityLog: [], lastDryRunPlan: null, lastFilterCandidates: null, lastIssue: null });
+  await browser.storage.local.set({ activityLog: [], lastDryRunPlan: null, lastFilterCandidates: null, lastIssue: null, lastRunReport: null });
   await renderDashboard();
 });
 
