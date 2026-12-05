@@ -1,5 +1,5 @@
 /**
- * @fileoverview Background service script for Auto Hierarchical Sorter (v3.6.8).
+ * @fileoverview Background service script for Auto Hierarchical Sorter (v3.6.9).
  *
  * ============================================================================
  * ARCHITECTURE & STORAGE SCHEMA OVERVIEW (FOR HUMAN & MACHINE DEVELOPERS)
@@ -231,7 +231,11 @@ const BUILTIN_TOPIC_STOP_WORDS = new Set((
   // 3.6.7: more words that named folders without saying what was in them
   "number numbers item items plus improve bring colleagues doors book plan save saving exclusive " +
   "register registered special requested supports feature features learn build happening receive joining " +
-  "com org net www"
+  "com org net www " +
+  // 3.6.9: contractions lose their apostrophe before this check ("You're" -> "youre")
+  "youre youve youll youd weve theyre theyve theyll ive ill dont doesnt didnt cant wont isnt " +
+  "arent wasnt werent shouldnt wouldnt couldnt hasnt havent hadnt heres whats thats theres whos " +
+  "wheres hows shes something anything everything nothing"
 ).split(" "));
 
 /** A brand folder needs this many emails before it is split into sender sub-folders. */
@@ -1691,7 +1695,8 @@ const MAX_FOLDER_NAME_LENGTH = 40;
  * Turns any text into a folder name the local mail store accepts on every OS:
  * plain ASCII letters, digits, spaces, dots, hyphens and underscores only, at most
  * MAX_FOLDER_NAME_LENGTH characters (cut at a word boundary). Accents are folded
- * ("Café" -> "Cafe"), apostrophes dropped ("Kyla's" -> "Kylas"), "&" becomes "and",
+ * ("Café" -> "Cafe"), apostrophes kept inside words ("Kyla's", "O'Brien") but dropped elsewhere,
+ * "&" becomes "and",
  * and emoji, flags and other punctuation are removed. Returns "" if nothing is left.
  * @param {string} name
  * @returns {string}
@@ -1700,9 +1705,11 @@ function sanitizeFolderSegment(name) {
   let cleaned = String(name || "")
     .normalize("NFKD")
     .replace(/[\u0300-\u036f]/g, "")
-    .replace(/['\u2018\u2019\u201B\u2032`]/g, "")
+    .replace(/[\u2018\u2019\u201B\u2032`]/g, "'")
+    // An apostrophe stays only between two letters ("Kyla's", "O'Brien"), never as a quote mark.
+    .replace(/(?<![A-Za-z])'+|'+(?![A-Za-z])/g, "")
     .replace(/&/g, " and ")
-    .replace(/[^A-Za-z0-9 ._-]+/g, " ")
+    .replace(/[^A-Za-z0-9 '._-]+/g, " ")
     .replace(/\s*-[\s-]*/g, "-")
     .replace(/_{2,}/g, "_")
     .replace(/\.{2,}/g, ".")
@@ -2212,20 +2219,36 @@ function matchAuthorInSubject(subject, authors) {
   for (const re of PLATFORM_AUTHOR_SUBJECTS) {
     const m = (subject || "").match(re);
     if (!m) continue;
-    let named = m[1].trim();
-    // "Live video with Mary L Trump and Dean Obeidallah now": the first name is the host.
-    if (re === PLATFORM_AUTHOR_SUBJECTS[0]) named = named.split(/\s*(?:,|\band\b|&)\s*/i)[0];
-    if (/,|\band\b|&/i.test(named)) return null;
-    const words = Array.from(nameTokens(named));
-    if (words.length < 2) return null;
-    // An author whose name is exactly the one named wins over longer names that contain it
-    // ("David Rothkopf" over "Deep State with David Rothkopf").
-    const exact = authors.filter((a) => isSameIdentityName(a, named));
-    if (exact.length === 1) return exact[0];
-    const hits = authors.filter((a) => words.every((w) => nameTokens(a).has(w)));
-    return hits.length === 1 ? hits[0] : null;
+    const named = m[1].trim();
+    // "Live video with Greg Williams and Azeem Azhar now": each host is tried in turn, and the
+    // first one with a folder wins. Other lists of several authors match nobody.
+    const isLive = re === PLATFORM_AUTHOR_SUBJECTS[0];
+    if (!isLive && /,|\band\b|&/i.test(named)) return null;
+    const names = isLive ? named.split(/\s*(?:,|\band\b|&)\s*/i) : [named];
+    for (const name of names) {
+      const author = matchOneAuthor(name, authors);
+      if (author) return author;
+    }
+    return null;
   }
   return null;
+}
+
+/**
+ * The one known author whose name matches `named` (at least two words), or null.
+ * @param {string} named
+ * @param {string[]} authors
+ * @returns {string|null}
+ */
+function matchOneAuthor(named, authors) {
+  const words = Array.from(nameTokens(named));
+  if (words.length < 2) return null;
+  // An author whose name is exactly the one named wins over longer names that contain it
+  // ("David Rothkopf" over "Deep State with David Rothkopf").
+  const exact = authors.filter((a) => isSameIdentityName(a, named));
+  if (exact.length === 1) return exact[0];
+  const hits = authors.filter((a) => words.every((w) => nameTokens(a).has(w)));
+  return hits.length === 1 ? hits[0] : null;
 }
 
 /**
@@ -2705,7 +2728,8 @@ async function saveRunReport(report) {
 function describeRiskyFolderName(name) {
   if (/[^\x20-\x7e]/.test(name)) return "non-ASCII characters";
   if (name.length > 40) return "longer than 40 characters";
-  if (/[()'’&,;%#]/.test(name)) return "punctuation";
+  // An apostrophe inside a word ("Kyla's", "O'Brien") is fine; a stray quote mark is not.
+  if (/[()’&,;%#]/.test(name) || /(?<![A-Za-z])'|'(?![A-Za-z])/.test(name)) return "punctuation";
   return null;
 }
 
