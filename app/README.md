@@ -1,4 +1,12 @@
-# Auto Hierarchical Sorter v3.6.18
+# Auto Hierarchical Sorter v3.6.19
+
+## Release Notes (v3.6.19)
+
+- **The new-folder count survives add-on updates.** The count of folders made in this Thunderbird session (limit 400) is now saved. Updating or reloading the add-on no longer gives a fresh allowance while Thunderbird keeps running; only a real Thunderbird start resets it. The paused banner in the Run Report has a **"Thunderbird has been restarted: reset the count"** button for the one case the add-on cannot detect (an add-on loaded temporarily from the Debugging page).
+- **The test folder is retried.** Before a live run creates any folders, it makes a test folder. If Thunderbird refuses, the sort now tries 3 times over 30 seconds before giving up, because Thunderbird can be busy just after it starts (downloading POP3 mail, compacting), which is when Startup Catch-Up runs.
+- **A clearer report when the test folder still fails.** The Run Report and alert say nothing was created or moved, how many tries were made, how many sub-folders the folder has, and the likely causes and fixes (fully quit Thunderbird; Repair Folder; the add-on console for Thunderbird's own error). Each failed try is logged to the console.
+
+**Updating:** install the new `.xpi` over the old one; do not uninstall first. Uninstalling an add-on deletes everything it saved: your settings, custom aliases, the undo record and the activity log.
 
 ## Release Notes (v3.6.18)
 
