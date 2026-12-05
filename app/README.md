@@ -1,4 +1,12 @@
-# Auto Hierarchical Sorter v3.6.13
+# Auto Hierarchical Sorter v3.6.14
+
+## Release Notes (v3.6.14)
+
+From the 3.6.13 live run (3,851 emails sorted into 366 new folders, no failures):
+
+* **NHS in one folder again:** `login.nhs.uk` mail joins `nhs.net` mail under Nhs instead of a separate "Login.nhs.uk" folder (a 3.6.13 regression).
+* **"Completed", not "Completed with problems", for a clean run:** planning advice such as "This run will create 366 new folders" is still shown, but no longer marks a run that had no refused folders, failed moves or emails left behind as having problems.
+* **Two-letter names are acronyms:** `ee.co.uk` becomes "EE" and `qq.com` "QQ" instead of "Ee.co.uk" / "Qq.com". A folder already made under the old name (`Ee.co.uk`) keeps being used.
 
 ## Release Notes (v3.6.13)
 
