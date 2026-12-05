@@ -1,5 +1,5 @@
 /**
- * @fileoverview Background service script for Auto Hierarchical Sorter (v3.6.10).
+ * @fileoverview Background service script for Auto Hierarchical Sorter (v3.6.11).
  *
  * ============================================================================
  * ARCHITECTURE & STORAGE SCHEMA OVERVIEW (FOR HUMAN & MACHINE DEVELOPERS)
@@ -74,6 +74,7 @@ const DEFAULT_SETTINGS = {
   yearSplitThreshold: 0,
   moveBatchSize: 250,
   maxMessagesPerRun: 0,
+  maxNewFoldersPerRun: 250,
   skipUnread: false,
   skipStarred: true,
   minAgeDays: 0,
@@ -677,6 +678,8 @@ function buildRuntimeConfig(rawSettings) {
     yearSplitThreshold: Math.max(0, Number(s.yearSplitThreshold) || 0),
     moveBatchSize: Math.max(25, Number(s.moveBatchSize) || 250),
     maxMessagesPerRun: Math.max(0, Number(s.maxMessagesPerRun) || 0),
+    maxNewFoldersPerRun: s.maxNewFoldersPerRun === undefined || s.maxNewFoldersPerRun === "" || Number.isNaN(Number(s.maxNewFoldersPerRun))
+      ? 250 : Math.max(0, Math.floor(Number(s.maxNewFoldersPerRun))),
     skipUnread: Boolean(s.skipUnread),
     skipStarred: Boolean(s.skipStarred),
     minAgeDays: Math.max(0, Number(s.minAgeDays) || 0),
@@ -2678,6 +2681,83 @@ function selectSubjectTopics(messages, contextTokens) {
 // Main Hierarchical Sort Pipeline
 // ============================================================================
 
+/** New folders created per batch in a live run; each batch is created, then its emails moved. */
+const FOLDER_BATCH_SIZE = 50;
+
+/**
+ * Groups the planned moves by "brand": the top-level folder (directly under the sort root)
+ * each destination sits in. Each group lists its destinations, the new folders it needs and
+ * its email count. Sorted by brand path so runs proceed in a predictable order.
+ * @param {Map<Object, Object[]>} planned dest node -> messages
+ * @returns {Array<{brand: Object, dests: Object[], newNodes: Set<Object>, msgCount: number}>}
+ */
+function groupPlanByBrand(planned) {
+  const groups = new Map();
+  for (const [dest, msgs] of planned.entries()) {
+    let brand = dest;
+    while (brand.parent && brand.parent.depth >= 1) brand = brand.parent;
+    if (!groups.has(brand)) groups.set(brand, { brand, dests: [], newNodes: new Set(), msgCount: 0 });
+    const g = groups.get(brand);
+    g.dests.push(dest);
+    g.msgCount += msgs.length;
+    for (let n = dest; n && !n.folder; n = n.parent) g.newNodes.add(n);
+  }
+  return Array.from(groups.values()).sort((a, b) => a.brand.path.localeCompare(b.brand.path));
+}
+
+/**
+ * Picks whole brand groups until `limit` new folders are used (0 = no limit). Groups that need
+ * no new folders are always taken; a single group bigger than the limit is taken on its own.
+ * @returns {Array} the selected groups, in input order
+ */
+function selectBrandGroups(groups, limit) {
+  if (!limit) return groups.slice();
+  let used = 0;
+  const picked = [];
+  for (const g of groups) {
+    const need = g.newNodes.size;
+    if (need === 0 || used === 0 || used + need <= limit) {
+      picked.push(g);
+      used += need;
+    }
+  }
+  return picked;
+}
+
+/** How many live runs `selectBrandGroups` needs to work through every group. */
+function countRunsNeeded(groups, limit) {
+  let remaining = groups.filter((g) => g.newNodes.size > 0);
+  if (!limit || remaining.length === 0) return 1;
+  let runs = 0;
+  while (remaining.length > 0) {
+    const picked = new Set(selectBrandGroups(remaining, limit));
+    remaining = remaining.filter((g) => !picked.has(g));
+    runs++;
+  }
+  return runs;
+}
+
+/**
+ * Splits brand groups into batches of about `size` new folders (whole brands only).
+ * @returns {Array<Array>} batches of groups
+ */
+function buildFolderBatches(groups, size) {
+  const batches = [];
+  let current = [];
+  let count = 0;
+  for (const g of groups) {
+    current.push(g);
+    count += g.newNodes.size;
+    if (count >= size) {
+      batches.push(current);
+      current = [];
+      count = 0;
+    }
+  }
+  if (current.length > 0) batches.push(current);
+  return batches;
+}
+
 /**
  * Creates the structured report saved as `lastRunReport` and shown on the dashboard.
  * @returns {Object}
@@ -2697,6 +2777,11 @@ function newRunReport(rootFolder, isDryRun) {
       messagesScanned: 0,
       guardSkipped: 0,
       deferredByCap: 0,
+      deferredByFolderLimit: 0,
+      deferredBrands: 0,
+      deferredFolders: 0,
+      notReached: 0,
+      notReachedFolders: 0,
       analysed: 0,
       unchanged: 0,
       plannedMoves: 0,
@@ -2744,11 +2829,14 @@ function describeRiskyFolderName(name) {
  *   2. Plan    – decide every message's FINAL folder in memory (Pass 1 sender, Pass 2
  *                subject topic, Pass 3 year). Dry-Run stops here and stores the plan.
  *   3. Check   – create and delete a test folder; if Thunderbird refuses, stop (nothing moved).
- *   4. Create  – create all needed folders, parents first. If creation breaks down
- *                completely, the empty folders made this run are removed and the run stops
- *                before moving anything. A folder that alone fails sends its messages to the
+ *   4. Create  – in batches of whole top-level folders (about 50 new folders each), up to
+ *                "Max New Folders Per Run"; the remaining top-level folders wait for the next
+ *                run. Folders are created parents first. If creation breaks down completely,
+ *                the unfinished batch's empty folders are removed and the run stops; earlier
+ *                batches stay sorted. A folder that alone fails sends its messages to the
  *                nearest existing ancestor instead.
- *   5. Move    – each message is moved once, straight to its final folder.
+ *   5. Move    – after each batch's folders exist, its messages are moved once, straight to
+ *                their final folder.
  *   6. Report  – undo journal, `lastRunReport`, activity log.
  *
  * @param {Object} targetRootFolder
@@ -3121,9 +3209,37 @@ async function runHierarchicalSort(targetRootFolder, options = {}) {
       if (dest === originOf.get(id)) { report.counts.unchanged++; continue; }
       if (!planned.has(dest)) planned.set(dest, []);
       planned.get(dest).push(msgById.get(id));
-      const st = stageOf.get(id) || "Pass 1 (Domain)";
-      report.counts.plannedByStage[st] = (report.counts.plannedByStage[st] || 0) + 1;
-      report.counts.plannedMoves++;
+    }
+
+    // ---- Max New Folders Per Run: take whole brands (top-level folders) until the budget is used ----
+    // Thunderbird can stop creating folders after a few hundred in one session, so a large
+    // first sort is spread over several runs. Folders that already exist cost nothing.
+    const folderLimit = RUNTIME.maxNewFoldersPerRun;
+    const brandGroups = groupPlanByBrand(planned);
+    const selectedGroups = selectBrandGroups(brandGroups, folderLimit);
+    const deferredGroups = brandGroups.filter((g) => !selectedGroups.includes(g));
+    if (deferredGroups.length > 0) {
+      const deferredMsgs = deferredGroups.reduce((n, g) => n + g.msgCount, 0);
+      const deferredFolders = deferredGroups.reduce((n, g) => n + g.newNodes.size, 0);
+      if (isDryRun) {
+        const runs = countRunsNeeded(brandGroups, folderLimit);
+        report.warnings.push(`This plan needs ${brandGroups.reduce((n, g) => n + g.newNodes.size, 0)} new folders. ` +
+          `With "Max New Folders Per Run" at ${folderLimit}, a live sort will take about ${runs} runs: each run sorts whole ` +
+          `top-level folders until it reaches ${folderLimit} new folders, and the next run carries on from there.`);
+      } else {
+        for (const g of deferredGroups) for (const dest of g.dests) planned.delete(dest);
+        report.counts.deferredByFolderLimit = deferredMsgs;
+        report.counts.deferredBrands = deferredGroups.length;
+        report.counts.deferredFolders = deferredFolders;
+      }
+    }
+
+    for (const [dest, msgs] of planned.entries()) {
+      for (const m of msgs) {
+        const st = stageOf.get(m.id) || "Pass 1 (Domain)";
+        report.counts.plannedByStage[st] = (report.counts.plannedByStage[st] || 0) + 1;
+        report.counts.plannedMoves++;
+      }
     }
 
     const neededNew = new Set();
@@ -3136,7 +3252,10 @@ async function runHierarchicalSort(targetRootFolder, options = {}) {
 
     // Pre-run sanity warnings
     const topLevelNew = toCreate.filter((n) => n.depth === 1).length;
-    if (toCreate.length > 150) report.warnings.push(`This run will create ${toCreate.length} new folders (${topLevelNew} directly under ${targetRootFolder.name}). Consider a smaller "Max Messages Per Run" for a first test.`);
+    if (toCreate.length > 300 && (!folderLimit || folderLimit > 300) && !(isDryRun && deferredGroups.length > 0)) {
+      report.warnings.push(`This run will create ${toCreate.length} new folders (${topLevelNew} directly under ${targetRootFolder.name}). ` +
+        `Thunderbird can stop creating folders after a few hundred; consider setting "Max New Folders Per Run" to 250.`);
+    }
     const risky = toCreate.map((n) => [n.path, describeRiskyFolderName(n.name)]).filter(([, why]) => why);
     if (risky.length > 0) {
       report.warnings.push(`${risky.length} planned folder name(s) may be rejected by the local mail store, e.g. ` +
@@ -3170,6 +3289,7 @@ async function runHierarchicalSort(targetRootFolder, options = {}) {
           skippedGuardCount: report.counts.guardSkipped,
           deferredCapCount: report.counts.deferredByCap,
           newFolderCount: toCreate.length,
+          runsNeeded: deferredGroups.length > 0 ? countRunsNeeded(brandGroups, folderLimit) : 1,
           entries
         }
       });
@@ -3230,110 +3350,162 @@ async function runHierarchicalSort(targetRootFolder, options = {}) {
     }
 
     // ------------------------------------------------------------------------
-    // PHASE 4: Create every needed folder before any message moves
+    // PHASE 4+5: Create folders and move messages, a batch of brands at a time
     // ------------------------------------------------------------------------
-    for (let i = 0; i < toCreate.length; i++) {
-      const node = toCreate[i];
-      if (folderCreateGuard.disabled) break;
-      // Nothing has moved yet, so wait out a cool-down rather than skipping folders:
-      // either Thunderbird recovers, or the guard gives up and the run stops cleanly.
-      const waitMs = folderCreateGuard.blockedUntil - Date.now();
-      if (waitMs > 0) {
-        setStatusBadge(true, `Thunderbird refused folders; retrying in ${Math.ceil(waitMs / 1000)}s...`);
-        await new Promise((resolve) => setTimeout(resolve, waitMs));
+    // Each batch's folders are created and its emails moved before the next batch starts,
+    // so if Thunderbird stops creating folders part-way, earlier batches stay sorted and
+    // undoable; only the unfinished batch's empty folders are removed.
+    const batches = buildFolderBatches(selectedGroups.filter((g) => g.dests.some((d) => planned.has(d))), FOLDER_BATCH_SIZE);
+    const totalMoves = report.counts.plannedMoves;
+    const usedTargets = new Set();
+    let doneMoves = 0;
+    let stoppedAtBatch = -1;
+    let removedEmpty = 0;
+
+    for (let bi = 0; bi < batches.length; bi++) {
+      const batch = batches[bi];
+      const batchCreate = Array.from(new Set(batch.flatMap((g) => Array.from(g.newNodes))))
+        .sort((a, b) => a.depth - b.depth || a.path.localeCompare(b.path));
+      const batchLabel = batches.length > 1 ? ` (batch ${bi + 1}/${batches.length})` : "";
+
+      // ---- Create this batch's folders, parents first ----
+      phaseStart = Date.now();
+      for (let i = 0; i < batchCreate.length; i++) {
+        const node = batchCreate[i];
+        if (folderCreateGuard.disabled) break;
+        // Wait out a cool-down rather than skipping folders: either Thunderbird recovers,
+        // or the guard gives up and this batch is rolled back cleanly.
+        const waitMs = folderCreateGuard.blockedUntil - Date.now();
+        if (waitMs > 0) {
+          setStatusBadge(true, `Thunderbird refused folders; retrying in ${Math.ceil(waitMs / 1000)}s...`);
+          await new Promise((resolve) => setTimeout(resolve, waitMs));
+        }
+        if (i % 10 === 0) setStatusBadge(true, `Creating folders ${report.counts.foldersCreated + 1}/${toCreate.length}...`);
+        currentStage = `Creating folder ${node.path}${batchLabel}`;
+        if (!node.parent.folder) { node.failed = true; continue; }
+        const created = await tryGetOrCreateChildFolder(node.parent.folder, node.name, false, createdPathsSet);
+        if (created) {
+          node.folder = created;
+          report.counts.foldersCreated++;
+        } else {
+          node.failed = true;
+        }
       }
-      if (i % 10 === 0) setStatusBadge(true, `Creating folders ${i + 1}/${toCreate.length}...`);
-      currentStage = `Creating folder ${node.path}`;
-      if (!node.parent.folder) { node.failed = true; continue; }
-      const created = await tryGetOrCreateChildFolder(node.parent.folder, node.name, false, createdPathsSet);
-      if (created) {
-        node.folder = created;
-        report.counts.foldersCreated++;
-      } else {
-        node.failed = true;
+      report.durationsMs.create = (report.durationsMs.create || 0) + (Date.now() - phaseStart);
+
+      if (folderCreateGuard.disabled) {
+        // Creation has broken down: remove this batch's empty folders, keep earlier batches.
+        currentStage = "Removing empty folders created in the unfinished batch";
+        for (const node of batchCreate.slice().reverse()) {
+          if (!node.folder || !createdPathsSet.has(node.path)) continue;
+          try {
+            const subs = await browser.folders.getSubFolders(node.folder, false);
+            const msgs = await getAllMessagesInFolder(node.folder);
+            if (subs.length === 0 && msgs.length === 0) {
+              await browser.folders.delete(node.folder);
+              createdPathsSet.delete(node.path);
+              node.folder = null;
+              report.counts.foldersCreated--;
+              removedEmpty++;
+            }
+          } catch (_) {
+            // leave it; it stays in the undo journal's created-folder list
+          }
+        }
+        stoppedAtBatch = bi;
+        break;
       }
+
+      // ---- Move this batch's messages, each once, straight to its final folder ----
+      phaseStart = Date.now();
+      const moveGroups = new Map(); // path -> { node, msgs }
+      for (const g of batch) {
+        for (const dest of g.dests) {
+          const msgs = planned.get(dest);
+          if (!msgs) continue;
+          let target = dest;
+          while (target && !target.folder) target = target.parent; // fallback to nearest existing ancestor
+          for (const msg of msgs) {
+            const origin = originOf.get(msg.id);
+            if (!target || target === origin || isAncestor(target, origin)) {
+              report.counts.leftInPlace++; // its folder could not be created and no parent fits
+              continue;
+            }
+            if (target !== dest) report.counts.fallbackMessages++;
+            if (!moveGroups.has(target.path)) moveGroups.set(target.path, { node: target, msgs: [] });
+            moveGroups.get(target.path).msgs.push(msg);
+          }
+        }
+      }
+      for (const { node, msgs } of moveGroups.values()) {
+        currentStage = `Moving ${msgs.length} messages to ${node.path}${batchLabel}`;
+        setStatusBadge(true, `Moving ${doneMoves}/${totalMoves} emails...`);
+        const res = await moveMessagesInChunks(msgs.map((m) => m.id), node.folder, "Sorting");
+        report.counts.moved += res.movedCount;
+        report.counts.moveFailed += res.failedCount;
+        doneMoves += msgs.length;
+        usedTargets.add(node.path);
+        for (const m of msgs) {
+          if (res.failedIds.has(m.id)) continue;
+          undoMoves.push({
+            id: m.id,
+            fromPath: m.folder.path,
+            toPath: node.path,
+            subject: m.subject || "",
+            date: m.date ? new Date(m.date).getTime() : 0,
+            author: m.author || ""
+          });
+        }
+      }
+      report.durationsMs.move = (report.durationsMs.move || 0) + (Date.now() - phaseStart);
     }
     report.counts.folderCreateFailures = folderCreateGuard.failures.length + folderCreateGuard.skippedWhileBlocked;
     report.createFailures = folderCreateGuard.failures.slice(0, 100);
-    endPhase("create");
+    phaseStart = Date.now();
 
-    if (folderCreateGuard.disabled) {
-      // Creation has broken down: undo the empty folders made so far and stop before moving anything.
-      currentStage = "Removing empty folders created this run";
-      let removed = 0;
-      for (const node of toCreate.slice().reverse()) {
-        if (!node.folder || !createdPathsSet.has(node.path)) continue;
-        try {
-          const subs = await browser.folders.getSubFolders(node.folder, false);
-          const msgs = await getAllMessagesInFolder(node.folder);
-          if (subs.length === 0 && msgs.length === 0) {
-            await browser.folders.delete(node.folder);
-            removed++;
-          }
-        } catch (_) {
-          // leave it; reported below
+    const stopped = stoppedAtBatch >= 0;
+    if (stopped) {
+      for (const batch of batches.slice(stoppedAtBatch)) {
+        for (const g of batch) {
+          report.counts.notReached += g.msgCount;
+          report.counts.notReachedFolders += g.newNodes.size;
         }
       }
-      report.status = "aborted";
-      report.stage = "Creating folders";
-      report.error = `Thunderbird stopped creating folders after ${report.counts.foldersCreated} were created; ${removed} empty folder(s) were removed again. No messages were moved.`;
-      await saveRunReport(report);
-      await reportFolderCreateFailures(targetRootFolder.path);
-      await reportIssue("Error", targetRootFolder.path, `Sort stopped before moving anything. ${report.error}`);
-      return;
     }
-
-    // ------------------------------------------------------------------------
-    // PHASE 5: Move each message once, straight to its final folder
-    // ------------------------------------------------------------------------
-    const moveGroups = new Map(); // path -> { node, msgs }
-    for (const [dest, msgs] of planned.entries()) {
-      let target = dest;
-      while (target && !target.folder) target = target.parent; // fallback to nearest existing ancestor
-      for (const msg of msgs) {
-        const origin = originOf.get(msg.id);
-        if (!target || target === origin || isAncestor(target, origin)) {
-          report.counts.leftInPlace++; // its folder could not be created and no parent fits
-          continue;
-        }
-        if (target !== dest) report.counts.fallbackMessages++;
-        if (!moveGroups.has(target.path)) moveGroups.set(target.path, { node: target, msgs: [] });
-        moveGroups.get(target.path).msgs.push(msg);
-      }
-    }
-
-    let doneMoves = 0;
-    const totalMoves = Array.from(moveGroups.values()).reduce((n, g) => n + g.msgs.length, 0);
-    for (const { node, msgs } of moveGroups.values()) {
-      currentStage = `Moving ${msgs.length} messages to ${node.path}`;
-      setStatusBadge(true, `Moving ${doneMoves}/${totalMoves} emails...`);
-      const res = await moveMessagesInChunks(msgs.map((m) => m.id), node.folder, "Sorting");
-      report.counts.moved += res.movedCount;
-      report.counts.moveFailed += res.failedCount;
-      doneMoves += msgs.length;
-      for (const m of msgs) {
-        if (res.failedIds.has(m.id)) continue;
-        undoMoves.push({
-          id: m.id,
-          fromPath: m.folder.path,
-          toPath: node.path,
-          subject: m.subject || "",
-          date: m.date ? new Date(m.date).getTime() : 0,
-          author: m.author || ""
-        });
-      }
-    }
-    endPhase("move");
 
     // ------------------------------------------------------------------------
     // PHASE 6: Undo journal & report
     // ------------------------------------------------------------------------
     currentStage = `Saving undo journal (${undoMoves.length} moves)`;
-    report.counts.undoEntries = await saveUndoJournal(targetRootFolder, undoMoves, createdPathsSet, false);
+    report.counts.undoEntries = await saveUndoJournal(targetRootFolder, undoMoves, createdPathsSet, stopped);
     if (report.counts.undoEntries < undoMoves.length) {
       report.warnings.push(`Only ${report.counts.undoEntries} of ${undoMoves.length} moves can be undone (undo journal limit).`);
     }
     const createFailureNote = await reportFolderCreateFailures(targetRootFolder.path);
+    const leftForLater = report.counts.notReached + report.counts.deferredByFolderLimit;
+
+    if (stopped) {
+      const restartHint = "Restart Thunderbird and run the sort again to continue.";
+      report.stage = "Creating folders";
+      if (report.counts.moved === 0) {
+        report.status = "aborted";
+        report.error = `Thunderbird stopped creating folders after ${report.counts.foldersCreated + removedEmpty} new folders; ` +
+          `${removedEmpty} empty folder(s) were removed again. No messages were moved. ${restartHint}`;
+        await saveRunReport(report);
+        await reportIssue("Error", targetRootFolder.path, `Sort stopped before moving anything. ${report.error}`);
+      } else {
+        report.status = "completed-with-problems";
+        report.error = `Thunderbird stopped creating folders after ${report.counts.foldersCreated + removedEmpty} new folders. ` +
+          `${report.counts.moved} emails were sorted into ${usedTargets.size} folders and can be undone; ` +
+          `${leftForLater} emails were left in ${targetRootFolder.name} for the next run` +
+          (removedEmpty > 0 ? ` (${removedEmpty} empty folder(s) from the unfinished batch were removed again)` : "") +
+          `. ${restartHint}`;
+        await saveRunReport(report);
+        await reportIssue("Warning", targetRootFolder.path, `Sort stopped part-way. ${report.error}`);
+      }
+      return;
+    }
+
     const hadProblems = report.counts.moveFailed > 0 || report.counts.folderCreateFailures > 0 ||
       report.counts.leftInPlace > 0 || report.warnings.length > 0;
     report.status = hadProblems ? "completed-with-problems" : "completed";
@@ -3341,12 +3513,15 @@ async function runHierarchicalSort(targetRootFolder, options = {}) {
     await appendActivityLog(
       "Auto-Sort",
       targetRootFolder.path,
-      `Sorted ${report.counts.moved} messages into ${moveGroups.size} folders (${report.counts.foldersCreated} new)` +
+      `Sorted ${report.counts.moved} messages into ${usedTargets.size} folders (${report.counts.foldersCreated} new)` +
       (report.counts.moveFailed > 0 ? ` (${report.counts.moveFailed} failed)` : "") +
       createFailureNote +
       (report.counts.fallbackMessages > 0 ? ` (${report.counts.fallbackMessages} sent to a parent folder instead)` : "") +
       (report.counts.leftInPlace > 0 ? ` (${report.counts.leftInPlace} left in place because their folder could not be created)` : "") +
       (report.counts.deferredByCap > 0 ? ` (${report.counts.deferredByCap} deferred by Max Messages Per Run cap)` : "") +
+      (report.counts.deferredByFolderLimit > 0
+        ? ` (${report.counts.deferredByFolderLimit} emails in ${report.counts.deferredBrands} top-level folders left for the next run by Max New Folders Per Run; run the sort again to continue)`
+        : "") +
       ` (${report.counts.guardSkipped} skipped by guards)`
     );
   } catch (err) {

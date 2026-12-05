@@ -101,7 +101,7 @@
         <span style="color: var(--muted); font-size: 13px;">Canonical email organisation, startup catch-up, error reporting &amp; filter synthesis</span>
       </div>
       <div>
-        <span class="badge">v3.6.10</span>
+        <span class="badge">v3.6.11</span>
         <button id="openDashboardBtn" style="margin-left:8px;">Preview &amp; Filter Exporter</button>
         <button id="openSettingsBtn" style="margin-left:6px;">Open Settings</button>
       </div>
@@ -132,6 +132,14 @@
       <div class="callout">
         <strong>POP3 Disk Housekeeping Tip:</strong> After moving thousands of messages out of a POP3 Inbox, right-click the account or choose <strong>File → Compact Folders</strong> in Thunderbird to reclaim disk space from the underlying <code>mbox</code> files.
       </div>
+    </section>
+
+    <section class="card">
+      <h2>4. Sorting a Large Inbox Over Several Runs</h2>
+      <ul>
+        <li><strong>Max New Folders Per Run (default 250):</strong> Thunderbird can stop creating folders after a few hundred in one session. A live sort therefore takes whole top-level folders (each with all its sub-folders) until it reaches this many new folders, and leaves the rest in the Inbox. Run the sort again to carry on; folders that already exist don't count. A Dry-Run shows the whole plan and how many runs it will take.</li>
+        <li><strong>Batches:</strong> Folders are created and emails moved about 50 new folders at a time. If Thunderbird stops creating folders part-way, the batches already done stay sorted and can be undone; only the unfinished batch's empty folders are removed. Restart Thunderbird and run the sort again to continue.</li>
+      </ul>
     </section>
   </div>
   <script src="help.js"></script>
