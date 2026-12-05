@@ -1,4 +1,11 @@
-# Auto Hierarchical Sorter v3.6.16
+# Auto Hierarchical Sorter v3.6.17
+
+## Release Notes (v3.6.17)
+
+- **Preview or Run, straight from the right-click menu.** The Dry-Run toggle from 3.6.16 is gone: Thunderbird closes an add-on's menu on every click, so switching the mode meant right-clicking again before doing the task. Instead, Auto-Sort, Unsort All Subfolders, Prune Empty Folders and Merge each open a sub-menu with **Preview (Dry-Run, Changes Nothing)…** and **Run Now**. Either is one right-click and one click away, and there is no mode to remember.
+- A Preview opens the Preview tab with **Apply … Now**, as in 3.6.16.
+- A Merge preview keeps the folder marked, so you can pick **Run Now** next without marking it again.
+- Automatic sorts of new mail and Startup Catch-Up always run for real. A Dry-Run setting saved by 3.6.16 is no longer used.
 
 ## Release Notes (v3.6.16)
 

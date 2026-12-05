@@ -38,7 +38,7 @@ async function refreshPopup() {
   } else if (state.pendingCount > 0) {
     statusEl.textContent = `Waiting (${state.pendingReason || "Settle / Quiet Hours"})`;
   } else {
-    statusEl.textContent = state.dryRunMode ? "Idle (Dry-Run Mode Active)" : "Idle — Ready";
+    statusEl.textContent = "Idle — Ready";
   }
 
   // Secondary schedule / quiet-hours subtext

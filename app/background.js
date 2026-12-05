@@ -1,5 +1,5 @@
 /**
- * @fileoverview Background service script for Auto Hierarchical Sorter (v3.6.16).
+ * @fileoverview Background service script for Auto Hierarchical Sorter (v3.6.17).
  *
  * ============================================================================
  * ARCHITECTURE & STORAGE SCHEMA OVERVIEW (FOR HUMAN & MACHINE DEVELOPERS)
@@ -64,7 +64,7 @@
  *    - `OPEN_DASHBOARD`       -> Focuses or opens `dashboard.html`.
  *    - `OPEN_HELP`            -> Focuses or opens `help.html`.
  *    - `UNDO_LAST_SORT`       -> Executes `executeUndoLastSort()`.
- *    - `APPLY_STAGED_PREVIEW` -> Runs `runHierarchicalSort(plan.rootFolder, { forceLive: true })`.
+ *    - `APPLY_STAGED_PREVIEW` -> Runs the staged Dry-Run live (`applyStagedDryRunPlan`).
  */
 
 /**
@@ -98,7 +98,6 @@ const DEFAULT_SETTINGS = {
   quietHoursStart: "09:00",
   quietHoursEnd: "17:30",
   autoSortAccountIds: [],
-  dryRunMode: false,
   showDestructiveMenus: true,
   customAliases: [
     "om asnani = Outskill",
@@ -730,7 +729,6 @@ function buildRuntimeConfig(rawSettings) {
     quietHoursStart: s.quietHoursStart || "09:00",
     quietHoursEnd: s.quietHoursEnd || "17:30",
     autoSortAccountIds: new Set(Array.isArray(s.autoSortAccountIds) ? s.autoSortAccountIds : []),
-    dryRunMode: Boolean(s.dryRunMode),
     showDestructiveMenus: Boolean(s.showDestructiveMenus),
     aliasRules: parseAliasRules(s.customAliases),
     relayDomains: new Set([...BUILTIN_RELAY_DOMAINS, ...parseTokenList(s.relayDomains)]),
@@ -822,8 +820,7 @@ async function reloadSettingsAndMenus() {
 // ============================================================================
 
 /**
- * Rebuilds the `folder_pane` context menu items according to `dryRunMode` and
- * `showDestructiveMenus`. Works on both account headers (`selectedAccount`) and
+ * Rebuilds the `folder_pane` context menu items according to `showDestructiveMenus`. Works on both account headers (`selectedAccount`) and
  * folder rows (`selectedFolder`).
  * @returns {Promise<void>}
  */
@@ -838,56 +835,52 @@ function rebuildContextMenus() {
   return menuRebuildQueue;
 }
 
-/** Title of the "merge here" menu item for the current marked folder and Dry-Run state. */
+/** Title of the "merge here" menu item for the currently marked folder. */
 function mergeTargetMenuTitle() {
-  const base = markedSourceFolder
+  return markedSourceFolder
     ? `Remediation: Merge "${markedSourceFolder.name}" Here & Delete Empty`
     : "Remediation: Merge Marked Folder Here & Delete Empty";
-  return RUNTIME.dryRunMode ? `${base} [DRY RUN PREVIEW]` : base;
+}
+
+/** The actions that each get a "Preview (Dry-Run)…" and a "Run Now" sub-item. */
+const MENU_ACTIONS = ["auto-sort-tree", "unsort-to-inbox", "prune-empty-folders", "merge-into-target"];
+
+/**
+ * Creates `id` as a parent item with two children: `${id}:preview` (Dry-Run, shown in
+ * the Preview tab with an Apply button) and `${id}:run` (live). One right-click and one
+ * click reach either, and there is no mode to remember.
+ */
+function createActionMenu(id, title, extra = {}) {
+  browser.menus.create({ id, title, contexts: ["folder_pane"], ...extra });
+  browser.menus.create({
+    id: `${id}:preview`,
+    parentId: id,
+    title: "Preview (Dry-Run, Changes Nothing)…",
+    contexts: ["folder_pane"]
+  });
+  browser.menus.create({
+    id: `${id}:run`,
+    parentId: id,
+    title: "Run Now",
+    contexts: ["folder_pane"]
+  });
+}
+
+/** Splits "auto-sort-tree:preview" into `{ action: "auto-sort-tree", dryRun: true }`. */
+function parseActionMenuId(menuItemId) {
+  const [action, mode] = String(menuItemId).split(":");
+  if (!MENU_ACTIONS.includes(action) || (mode !== "preview" && mode !== "run")) return null;
+  return { action, dryRun: mode === "preview" };
 }
 
 async function executeRebuildContextMenus() {
   await browser.menus.removeAll();
 
-  // Always shown, whatever else is hidden: every action below follows this toggle.
-  browser.menus.create({
-    id: "dry-run-toggle",
-    type: "checkbox",
-    title: "Dry-Run (Preview Only, Changes Nothing)",
-    checked: Boolean(RUNTIME.dryRunMode),
-    contexts: ["folder_pane"]
-  });
-
-  browser.menus.create({
-    id: "sep-dry-run",
-    type: "separator",
-    contexts: ["folder_pane"]
-  });
-
-  browser.menus.create({
-    id: "auto-sort-tree",
-    title: RUNTIME.dryRunMode
-      ? "Auto-Sort Folder Tree [DRY RUN PREVIEW]"
-      : "Auto-Sort Folder Tree (Domain → Sender → Subject)",
-    contexts: ["folder_pane"]
-  });
+  createActionMenu("auto-sort-tree", "Auto-Sort Folder Tree (Domain → Sender → Subject)");
 
   if (RUNTIME.showDestructiveMenus) {
-    browser.menus.create({
-      id: "unsort-to-inbox",
-      title: RUNTIME.dryRunMode
-        ? "Unsort All Subfolders → Inbox [DRY RUN PREVIEW]"
-        : "Unsort All Subfolders → Move Mail to Inbox & Delete Empty Folders",
-      contexts: ["folder_pane"]
-    });
-
-    browser.menus.create({
-      id: "prune-empty-folders",
-      title: RUNTIME.dryRunMode
-        ? "Prune Empty Folders (Leaf-to-Root) [DRY RUN PREVIEW]"
-        : "Prune Empty Folders (Leaf-to-Root)",
-      contexts: ["folder_pane"]
-    });
+    createActionMenu("unsort-to-inbox", "Unsort All Subfolders → Move Mail to Inbox & Delete Empty Folders");
+    createActionMenu("prune-empty-folders", "Prune Empty Folders (Leaf-to-Root)");
 
     browser.menus.create({
       id: "sep-1",
@@ -901,12 +894,7 @@ async function executeRebuildContextMenus() {
       contexts: ["folder_pane"]
     });
 
-    browser.menus.create({
-      id: "merge-into-target",
-      title: mergeTargetMenuTitle(),
-      contexts: ["folder_pane"],
-      enabled: Boolean(markedSourceFolder)
-    });
+    createActionMenu("merge-into-target", mergeTargetMenuTitle(), { enabled: Boolean(markedSourceFolder) });
   }
 
   browser.menus.create({
@@ -960,7 +948,6 @@ browser.runtime.onMessage.addListener(async (msg) => {
     return {
       isRunning,
       progressText,
-      dryRunMode: RUNTIME.dryRunMode,
       pendingCount: pendingInboxFolders.size,
       pendingReason,
       nextRunAt,
@@ -1009,12 +996,6 @@ browser.messages.onNewMailReceived.addListener((folder) => {
 });
 
 browser.menus.onClicked.addListener(async (info) => {
-  if (info.menuItemId === "dry-run-toggle") {
-    // Saving the setting rebuilds the menu (storage.onChanged), so the tick and the
-    // "[DRY RUN PREVIEW]" titles always match the stored state.
-    await browser.storage.local.set({ dryRunMode: Boolean(info.checked) });
-    return;
-  }
   if (info.menuItemId === "open-options") {
     await browser.runtime.openOptionsPage();
     return;
@@ -1032,7 +1013,13 @@ browser.menus.onClicked.addListener(async (info) => {
   const selectedFolder = info.selectedFolder;
   if (!selectedAccount && !selectedFolder) return;
 
-  if (info.menuItemId === "auto-sort-tree") {
+  // "<action>:preview" runs the action as a Dry-Run; "<action>:run" runs it live.
+  const picked = parseActionMenuId(info.menuItemId);
+  const action = picked ? picked.action : info.menuItemId;
+  const dryRun = picked ? picked.dryRun : false;
+  if (MENU_ACTIONS.includes(action) && !picked) return;
+
+  if (action === "auto-sort-tree") {
     try {
       const targetRoot = selectedFolder
         ? selectedFolder
@@ -1047,14 +1034,14 @@ browser.menus.onClicked.addListener(async (info) => {
         return;
       }
       pendingInboxFolders.delete(targetRoot.path);
-      await runHierarchicalSort(targetRoot);
+      await runHierarchicalSort(targetRoot, { dryRun });
     } catch (err) {
       await reportIssue("Error", selectedFolder?.path || selectedAccount?.name || "Sort", "Hierarchical sort failed", err);
       setStatusBadge(false);
     }
-  } else if (info.menuItemId === "unsort-to-inbox") {
+  } else if (action === "unsort-to-inbox") {
     try {
-      const unsortOptions = { dryRun: RUNTIME.dryRunMode };
+      const unsortOptions = { dryRun };
       if (selectedAccount) {
         await unsortAccountToInbox(selectedAccount.id, { ...unsortOptions, accountName: selectedAccount.name });
       } else if (selectedFolder) {
@@ -1064,14 +1051,14 @@ browser.menus.onClicked.addListener(async (info) => {
       await reportIssue("Error", selectedFolder?.path || selectedAccount?.name || "Unsort", "Unsort to Inbox failed", err);
       setStatusBadge(false);
     }
-  } else if (info.menuItemId === "prune-empty-folders") {
+  } else if (action === "prune-empty-folders") {
     try {
-      await runStandalonePruneEmptyBranches(selectedAccount, selectedFolder, { dryRun: RUNTIME.dryRunMode });
+      await runStandalonePruneEmptyBranches(selectedAccount, selectedFolder, { dryRun });
     } catch (err) {
       await reportIssue("Error", selectedFolder?.path || selectedAccount?.name || "Prune", "Prune Empty Folders failed", err);
       setStatusBadge(false);
     }
-  } else if (info.menuItemId === "merge-mark-source" && selectedFolder) {
+  } else if (action === "merge-mark-source" && selectedFolder) {
     if (isProtectedSpecialFolder(selectedFolder) || selectedFolder.type === "inbox") {
       await reportIssue("Warning", selectedFolder.path, "Cannot mark Inbox or a protected folder for merge");
       return;
@@ -1081,18 +1068,21 @@ browser.menus.onClicked.addListener(async (info) => {
       title: mergeTargetMenuTitle(),
       enabled: true
     });
-  } else if (info.menuItemId === "merge-into-target" && markedSourceFolder && selectedFolder) {
+  } else if (action === "merge-into-target" && markedSourceFolder && selectedFolder) {
     if (markedSourceFolder.path === selectedFolder.path) {
       await reportIssue("Warning", selectedFolder.path, "Source and destination folders are identical");
       return;
     }
     try {
-      await mergeFolderIntoTarget(markedSourceFolder, selectedFolder, { dryRun: RUNTIME.dryRunMode });
-      markedSourceFolder = null;
-      await browser.menus.update("merge-into-target", {
-        title: mergeTargetMenuTitle(),
-        enabled: false
-      });
+      await mergeFolderIntoTarget(markedSourceFolder, selectedFolder, { dryRun });
+      // A preview keeps the folder marked, so "Run Now" (or Apply) can follow straight away.
+      if (!dryRun) {
+        markedSourceFolder = null;
+        await browser.menus.update("merge-into-target", {
+          title: mergeTargetMenuTitle(),
+          enabled: false
+        });
+      }
     } catch (err) {
       await reportIssue("Error", `${markedSourceFolder.name} → ${selectedFolder.name}`, "Folder merge failed", err);
       setStatusBadge(false);
@@ -1144,7 +1134,7 @@ async function applyStagedDryRunPlan() {
   try {
     if (kind === "sort") {
       if (!plan.rootFolder) return;
-      await runHierarchicalSort(plan.rootFolder, { forceLive: true });
+      await runHierarchicalSort(plan.rootFolder);
     } else if (kind === "unsort") {
       if (plan.scope === "account") {
         await unsortAccountToInbox(plan.accountId, { dryRun: false, accountName: plan.targetName });
@@ -3146,7 +3136,7 @@ function scheduleSortContinuation(rootFolder, loop) {
       return;
     }
     try {
-      await runHierarchicalSort(rootFolder, { forceLive: true, loop });
+      await runHierarchicalSort(rootFolder, { loop });
     } catch (err) {
       await reportIssue("Error", rootFolder.path, "Automatic follow-on sort failed", err);
       setStatusBadge(false);
@@ -3343,11 +3333,12 @@ function describeRiskyFolderName(name) {
  *   6. Report  – undo journal, `lastRunReport`, activity log.
  *
  * @param {Object} targetRootFolder
- * @param {{ forceLive?: boolean }} [options={}]
+ * @param {{ dryRun?: boolean, loop?: Object }} [options={}] `dryRun` only from the menu's
+ *   "Preview (Dry-Run)…"; every other caller (new mail, Startup Catch-Up, Apply) runs live.
  * @returns {Promise<void>}
  */
 async function runHierarchicalSort(targetRootFolder, options = {}) {
-  const isDryRun = options.forceLive ? false : RUNTIME.dryRunMode;
+  const isDryRun = options.dryRun === true;
   const report = newRunReport(targetRootFolder, isDryRun);
   let currentStage = `Scanning ${targetRootFolder.path}`;
   let phaseStart = Date.now();
