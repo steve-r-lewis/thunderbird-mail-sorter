@@ -1,5 +1,5 @@
 /**
- * @fileoverview Background service script for Auto Hierarchical Sorter (v3.6.13).
+ * @fileoverview Background service script for Auto Hierarchical Sorter (v3.6.14).
  *
  * ============================================================================
  * ARCHITECTURE & STORAGE SCHEMA OVERVIEW (FOR HUMAN & MACHINE DEVELOPERS)
@@ -160,11 +160,12 @@ const BUILTIN_RELAY_DOMAINS = [
 ];
 
 /**
- * Second-level labels used under two-letter country codes ("ebay.com.hk", "restec.or.jp",
- * "nhs.net" excepted): with one of these, the brand sits at `parts[length - 3]` too.
+ * Second-level labels used under two-letter country codes ("ebay.com.hk", "restec.or.jp"):
+ * with one of these, the brand sits at `parts[length - 3]` too. Not "nhs": "login.nhs.uk"
+ * is NHS, the same as "nhs.net".
  */
 const COUNTRY_SECOND_LEVEL_LABELS = new Set([
-  "co", "com", "net", "org", "ac", "gov", "edu", "or", "ne", "go", "ltd", "plc", "sch", "nhs", "gob", "nic", "mil"
+  "co", "com", "net", "org", "ac", "gov", "edu", "or", "ne", "go", "ltd", "plc", "sch", "gob", "nic", "mil"
 ]);
 
 /** Domain names too vague alone: they keep their ending ("notifications.gov.scot" -> "Gov.scot"). */
@@ -1960,9 +1961,12 @@ function parseAuthorAddress(author) {
     return null;
   }
 
-  // A vague or very short name keeps its domain ending ("Judge.me", "Service.gov.uk").
+  // A vague name keeps its domain ending ("Judge.me", "Service.gov.uk"); a two-letter
+  // name is an acronym ("ee.co.uk" -> "EE", "qq.com" -> "QQ").
   const rootLower = rootName.toLowerCase();
-  const brand = (rootName.length <= 2 || GENERIC_DOMAIN_WORDS.has(rootLower) || VAGUE_ROOT_LABELS.has(rootLower) ||
+  const brand = rootName.length <= 2 && /^[a-z0-9]+$/.test(rootLower)
+    ? rootLower.toUpperCase()
+    : (rootName.length <= 2 || GENERIC_DOMAIN_WORDS.has(rootLower) || VAGUE_ROOT_LABELS.has(rootLower) ||
     RUNTIME.stopWords.has(rootLower))
     ? rootLower.charAt(0).toUpperCase() + rootLower.slice(1) + "." + parts.slice(rootIndex + 1).join(".")
     : formatTitleTokens(rootName);
@@ -3096,6 +3100,11 @@ async function runHierarchicalSort(targetRootFolder, options = {}) {
       if (getRelativeDepth(targetRootFolder, f) !== 1) continue;
       const skel = getDomainSkeleton(f.name);
       if (skel && !existingFolderBySkel.has(skel)) existingFolderBySkel.set(skel, f);
+      // A folder made before 3.6.14 for a two-letter name ("Ee.co.uk") keeps its mail as "EE".
+      const shortName = f.name.match(/^([a-z0-9]{2})\.[a-z]{2,}(\.[a-z]{2,})?$/i);
+      if (shortName && !existingFolderBySkel.has(shortName[1].toLowerCase())) {
+        existingFolderBySkel.set(shortName[1].toLowerCase(), f);
+      }
     }
 
     const rawMessages = [];
@@ -3486,6 +3495,7 @@ async function runHierarchicalSort(targetRootFolder, options = {}) {
       report.warnings.push(`${risky.length} planned folder name(s) may be rejected by the local mail store, e.g. ` +
         risky.slice(0, 5).map(([p, why]) => `"${p}" (${why})`).join(", "));
     }
+    const planningWarningCount = report.warnings.length;
     endPhase("plan");
 
     const entries = Array.from(planned.entries())
@@ -3729,8 +3739,9 @@ async function runHierarchicalSort(targetRootFolder, options = {}) {
       return;
     }
 
+    // Planning advice ("this run will create 366 folders") is not a problem with the run.
     const hadProblems = report.counts.moveFailed > 0 || report.counts.folderCreateFailures > 0 ||
-      report.counts.leftInPlace > 0 || report.warnings.length > 0;
+      report.counts.leftInPlace > 0 || report.warnings.length > planningWarningCount;
     report.status = hadProblems ? "completed-with-problems" : "completed";
     await saveRunReport(report);
     await appendActivityLog(
