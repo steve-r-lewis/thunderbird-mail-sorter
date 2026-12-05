@@ -1,5 +1,5 @@
 /**
- * @fileoverview Background service script for Auto Hierarchical Sorter (v3.6.14).
+ * @fileoverview Background service script for Auto Hierarchical Sorter (v3.6.15).
  *
  * ============================================================================
  * ARCHITECTURE & STORAGE SCHEMA OVERVIEW (FOR HUMAN & MACHINE DEVELOPERS)
@@ -64,6 +64,12 @@
  *    - `APPLY_STAGED_PREVIEW` -> Runs `runHierarchicalSort(plan.rootFolder, { forceLive: true })`.
  */
 
+/**
+ * Most new folders created in one Thunderbird session (and so the highest "Max New Folders
+ * Per Run"). Thunderbird stopped creating folders after 503 in one session; 400 leaves headroom.
+ */
+const MAX_NEW_FOLDERS_CEILING = 400;
+
 /** @type {Object} Default user settings persisted in `browser.storage.local`. */
 const DEFAULT_SETTINGS = {
   minDomainCount: 2,
@@ -75,6 +81,7 @@ const DEFAULT_SETTINGS = {
   moveBatchSize: 250,
   maxMessagesPerRun: 0,
   maxNewFoldersPerRun: 250,
+  autoContinueRuns: true,
   skipUnread: false,
   skipStarred: true,
   minAgeDays: 0,
@@ -676,6 +683,15 @@ function parseAliasRules(raw) {
   return rules;
 }
 
+/** "Max New Folders Per Run" as stored -> 1..400 (missing = 250; the old "0 = unlimited" = 400). */
+function clampFolderLimit(raw) {
+  if (raw === undefined || raw === null || raw === "") return 250;
+  const n = Math.floor(Number(raw));
+  if (Number.isNaN(n)) return 250;
+  if (n <= 0 || n > MAX_NEW_FOLDERS_CEILING) return MAX_NEW_FOLDERS_CEILING;
+  return n;
+}
+
 /**
  * Normalizes raw stored settings into typed runtime structures (`Set`, `Array`, clamped numbers).
  * @param {Object} rawSettings
@@ -696,8 +712,8 @@ function buildRuntimeConfig(rawSettings) {
     yearSplitThreshold: Math.max(0, Number(s.yearSplitThreshold) || 0),
     moveBatchSize: Math.max(25, Number(s.moveBatchSize) || 250),
     maxMessagesPerRun: Math.max(0, Number(s.maxMessagesPerRun) || 0),
-    maxNewFoldersPerRun: s.maxNewFoldersPerRun === undefined || s.maxNewFoldersPerRun === "" || Number.isNaN(Number(s.maxNewFoldersPerRun))
-      ? 250 : Math.max(0, Math.floor(Number(s.maxNewFoldersPerRun))),
+    maxNewFoldersPerRun: clampFolderLimit(s.maxNewFoldersPerRun),
+    autoContinueRuns: s.autoContinueRuns === undefined ? true : Boolean(s.autoContinueRuns),
     skipUnread: Boolean(s.skipUnread),
     skipStarred: Boolean(s.skipStarred),
     minAgeDays: Math.max(0, Number(s.minAgeDays) || 0),
@@ -2672,10 +2688,20 @@ async function reportFolderCreateFailures(rootPath) {
  */
 const UNDO_JOURNAL_LIMIT = 30000;
 
-async function saveUndoJournal(targetRootFolder, undoMoves, createdPathsSet, partial) {
-  if (undoMoves.length === 0) return 0;
+async function saveUndoJournal(targetRootFolder, undoMoves, createdPathsSet, partial, append = false) {
   const undoLimit = UNDO_JOURNAL_LIMIT;
   try {
+    // An automatic follow-on run adds to the sequence's journal, so one Undo reverts every run.
+    let moves = undoMoves;
+    let createdPaths = Array.from(createdPathsSet);
+    if (append) {
+      const prev = (await browser.storage.local.get({ lastUndoJournal: null })).lastUndoJournal;
+      if (prev && prev.accountId === targetRootFolder.accountId && prev.rootPath === targetRootFolder.path) {
+        moves = (prev.moves || []).concat(undoMoves);
+        createdPaths = Array.from(new Set([...(prev.createdPaths || []), ...createdPaths]));
+      }
+    }
+    if (moves.length === 0) return 0;
     // Each message is moved once per run, so 30,000 entries covers a large inbox in one journal.
     await browser.storage.local.set({
       lastUndoJournal: {
@@ -2683,11 +2709,11 @@ async function saveUndoJournal(targetRootFolder, undoMoves, createdPathsSet, par
         accountId: targetRootFolder.accountId,
         rootPath: targetRootFolder.path,
         partial: Boolean(partial),
-        moves: undoMoves.slice(0, undoLimit),
-        createdPaths: Array.from(createdPathsSet)
+        moves: moves.slice(0, undoLimit),
+        createdPaths
       }
     });
-    return Math.min(undoMoves.length, undoLimit);
+    return Math.min(moves.length, undoLimit);
   } catch (journalErr) {
     await reportIssue("Warning", targetRootFolder.path, "Undo journal was too large to save", journalErr);
     return 0;
@@ -2908,6 +2934,64 @@ function selectWordTopics(messages, contextTokens, folderTotal) {
 // Main Hierarchical Sort Pipeline
 // ============================================================================
 
+/** New folders created so far in this Thunderbird session (the background page lives as long). */
+let sessionFoldersCreated = 0;
+
+/** Sorts running right now; an automatic follow-on run waits for them. */
+let activeSortCount = 0;
+
+/** Pause between automatic follow-on runs. */
+const AUTO_CONTINUE_DELAY_MS = 3000;
+
+/**
+ * Starts the next run of an automatic sequence once no other sort is running.
+ * @param {Object} rootFolder
+ * @param {{ runs: number, moved: number, foldersCreated: number, startedAt: number }} loop
+ */
+function scheduleSortContinuation(rootFolder, loop) {
+  setTimeout(async () => {
+    if (activeSortCount > 0) {
+      scheduleSortContinuation(rootFolder, loop);
+      return;
+    }
+    try {
+      await runHierarchicalSort(rootFolder, { forceLive: true, loop });
+    } catch (err) {
+      await reportIssue("Error", rootFolder.path, "Automatic follow-on sort failed", err);
+      setStatusBadge(false);
+    }
+  }, AUTO_CONTINUE_DELAY_MS);
+}
+
+/**
+ * Ends a sequence of automatic runs: totals go into the run report (`report.sequence`) and
+ * one activity-log line says whether everything is sorted or how to carry on.
+ * @param {Object} report This (last) run's report, not yet saved.
+ * @param {Object} rootFolder
+ * @param {{ runs: number, moved: number, foldersCreated: number }} loop Totals before this run.
+ * @param {"done"|"paused-session"|"stopped-problems"|"manual"} state
+ */
+async function finishSortSequence(report, rootFolder, loop, state) {
+  const runs = loop.runs + 1;
+  const moved = loop.moved + report.counts.moved;
+  const created = loop.foldersCreated + report.counts.foldersCreated;
+  const left = report.counts.deferredByFolderLimit;
+  report.sequence = { runs, moved, foldersCreated: created, left, state, sessionFolders: sessionFoldersCreated };
+  await saveRunReport(report);
+  const totals = `Sorted ${moved} emails in ${runs} run${runs === 1 ? "" : "s"} (${created} new folders)`;
+  if (state === "done") {
+    await appendActivityLog("Auto-Sort", rootFolder.path, `${totals}. Everything is sorted.`);
+  } else if (state === "paused-session") {
+    await appendActivityLog("Auto-Sort", rootFolder.path,
+      `${totals}. Paused: ${sessionFoldersCreated} new folders made in this Thunderbird session (limit ${MAX_NEW_FOLDERS_CEILING}). ` +
+      `${left} emails are left. Restart Thunderbird to continue` +
+      (RUNTIME.startupCatchUpSort ? " (Startup Catch-Up will carry on automatically)." : ", then run the sort again."));
+  } else if (state === "stopped-problems") {
+    await appendActivityLog("Auto-Sort", rootFolder.path,
+      `${totals}. Stopped continuing because this run had problems (see Run Report). ${left} emails are left; run the sort again to continue.`);
+  }
+}
+
 /** New folders created per batch in a live run; each batch is created, then its emails moved. */
 const FOLDER_BATCH_SIZE = 50;
 
@@ -2933,17 +3017,17 @@ function groupPlanByBrand(planned) {
 }
 
 /**
- * Picks whole brand groups until `limit` new folders are used (0 = no limit). Groups that need
- * no new folders are always taken; a single group bigger than the limit is taken on its own.
+ * Picks whole brand groups until `limit` new folders are used. Groups that need no new folders
+ * are always taken; a single group bigger than the limit is taken on its own, unless
+ * `allowOversizedFirst` is false (the session's folder budget is nearly used up).
  * @returns {Array} the selected groups, in input order
  */
-function selectBrandGroups(groups, limit) {
-  if (!limit) return groups.slice();
+function selectBrandGroups(groups, limit, { allowOversizedFirst = true } = {}) {
   let used = 0;
   const picked = [];
   for (const g of groups) {
     const need = g.newNodes.size;
-    if (need === 0 || used === 0 || used + need <= limit) {
+    if (need === 0 || used + need <= limit || (allowOversizedFirst && used === 0 && limit > 0)) {
       picked.push(g);
       used += need;
     }
@@ -3057,8 +3141,9 @@ function describeRiskyFolderName(name) {
  *                subject topic, Pass 3 year). Dry-Run stops here and stores the plan.
  *   3. Check   – create and delete a test folder; if Thunderbird refuses, stop (nothing moved).
  *   4. Create  – in batches of whole top-level folders (about 50 new folders each), up to
- *                "Max New Folders Per Run"; the remaining top-level folders wait for the next
- *                run. Folders are created parents first. If creation breaks down completely,
+ *                "Max New Folders Per Run" (at most 400 per Thunderbird session); the remaining
+ *                top-level folders wait for the next run, which starts automatically when
+ *                "Continue automatically" is on. Folders are created parents first. If creation breaks down completely,
  *                the unfinished batch's empty folders are removed and the run stops; earlier
  *                batches stay sorted. A folder that alone fails sends its messages to the
  *                nearest existing ancestor instead.
@@ -3082,6 +3167,11 @@ async function runHierarchicalSort(targetRootFolder, options = {}) {
   setStatusBadge(true, `Scanning ${targetRootFolder.name}...`);
 
   resetFolderCreateGuard();
+  activeSortCount++;
+  const loop = options.loop
+    ? { ...options.loop }
+    : { runs: 0, moved: 0, foldersCreated: 0, startedAt: Date.now() };
+  const appendUndo = Boolean(options.loop);
   const undoMoves = [];
   const createdPathsSet = new Set();
 
@@ -3447,8 +3537,13 @@ async function runHierarchicalSort(targetRootFolder, options = {}) {
     // Thunderbird can stop creating folders after a few hundred in one session, so a large
     // first sort is spread over several runs. Folders that already exist cost nothing.
     const folderLimit = RUNTIME.maxNewFoldersPerRun;
+    // A live run also stays within what is left of the session's 400-folder budget.
+    const sessionLeft = Math.max(0, MAX_NEW_FOLDERS_CEILING - sessionFoldersCreated);
+    const runLimit = isDryRun ? folderLimit : Math.min(folderLimit, sessionLeft);
     const brandGroups = groupPlanByBrand(planned);
-    const selectedGroups = selectBrandGroups(brandGroups, folderLimit);
+    const selectedGroups = selectBrandGroups(brandGroups, runLimit, {
+      allowOversizedFirst: isDryRun || sessionLeft >= folderLimit
+    });
     const deferredGroups = brandGroups.filter((g) => !selectedGroups.includes(g));
     if (deferredGroups.length > 0) {
       const deferredMsgs = deferredGroups.reduce((n, g) => n + g.msgCount, 0);
@@ -3484,12 +3579,6 @@ async function runHierarchicalSort(targetRootFolder, options = {}) {
 
     // Pre-run sanity warnings
     const topLevelNew = toCreate.filter((n) => n.depth === 1).length;
-    if (toCreate.length > 300 && (!folderLimit || folderLimit > 300) && !(isDryRun && deferredGroups.length > 0)) {
-      const limitText = folderLimit ? `is set to ${folderLimit}` : "is 0 (no limit)";
-      report.warnings.push(`This run will create ${toCreate.length} new folders (${topLevelNew} directly under ${targetRootFolder.name}) ` +
-        `in one go, because "Max New Folders Per Run" ${limitText}. Thunderbird can stop creating folders after a few ` +
-        `hundred; a limit of 250 would spread this over ${countRunsNeeded(brandGroups, 250)} runs.`);
-    }
     const risky = toCreate.map((n) => [n.path, describeRiskyFolderName(n.name)]).filter(([, why]) => why);
     if (risky.length > 0) {
       report.warnings.push(`${risky.length} planned folder name(s) may be rejected by the local mail store, e.g. ` +
@@ -3543,6 +3632,15 @@ async function runHierarchicalSort(targetRootFolder, options = {}) {
 
     if (report.counts.plannedMoves === 0) {
       report.status = "completed";
+      if (report.counts.deferredByFolderLimit > 0) {
+        // Everything left needs new folders, and this session's folder budget is used up.
+        await finishSortSequence(report, targetRootFolder, loop, "paused-session");
+        return;
+      }
+      if (loop.runs > 0) {
+        await finishSortSequence(report, targetRootFolder, loop, "done");
+        return;
+      }
       await saveRunReport(report);
       await appendActivityLog("Auto-Sort", targetRootFolder.path, "Nothing to move: every message is already filed");
       return;
@@ -3622,6 +3720,7 @@ async function runHierarchicalSort(targetRootFolder, options = {}) {
         if (created) {
           node.folder = created;
           report.counts.foldersCreated++;
+          sessionFoldersCreated++;
         } else {
           node.failed = true;
         }
@@ -3710,7 +3809,7 @@ async function runHierarchicalSort(targetRootFolder, options = {}) {
     // PHASE 6: Undo journal & report
     // ------------------------------------------------------------------------
     currentStage = `Saving undo journal (${undoMoves.length} moves)`;
-    report.counts.undoEntries = await saveUndoJournal(targetRootFolder, undoMoves, createdPathsSet, stopped);
+    report.counts.undoEntries = await saveUndoJournal(targetRootFolder, undoMoves, createdPathsSet, stopped, appendUndo);
     if (report.counts.undoEntries < undoMoves.length) {
       report.warnings.push(`Only ${report.counts.undoEntries} of ${undoMoves.length} moves can be undone (undo journal limit).`);
     }
@@ -3743,7 +3842,21 @@ async function runHierarchicalSort(targetRootFolder, options = {}) {
     const hadProblems = report.counts.moveFailed > 0 || report.counts.folderCreateFailures > 0 ||
       report.counts.leftInPlace > 0 || report.warnings.length > planningWarningCount;
     report.status = hadProblems ? "completed-with-problems" : "completed";
-    await saveRunReport(report);
+    let sequenceState = null;
+    if (report.counts.deferredByFolderLimit > 0) {
+      const budgetLeft = MAX_NEW_FOLDERS_CEILING - sessionFoldersCreated;
+      if (!RUNTIME.autoContinueRuns) sequenceState = loop.runs > 0 ? "manual" : null;
+      else if (hadProblems) sequenceState = "stopped-problems";
+      else if (report.counts.moved === 0) sequenceState = "paused-session";
+      else if (budgetLeft <= 0) sequenceState = "paused-session";
+      else sequenceState = "continuing";
+    } else if (loop.runs > 0) {
+      sequenceState = "done";
+    }
+    if (sequenceState === "continuing") {
+      report.counts.continuingAutomatically = true;
+    }
+    if (!sequenceState || sequenceState === "continuing") await saveRunReport(report);
     await appendActivityLog(
       "Auto-Sort",
       targetRootFolder.path,
@@ -3754,10 +3867,19 @@ async function runHierarchicalSort(targetRootFolder, options = {}) {
       (report.counts.leftInPlace > 0 ? ` (${report.counts.leftInPlace} left in place because their folder could not be created)` : "") +
       (report.counts.deferredByCap > 0 ? ` (${report.counts.deferredByCap} deferred by Max Messages Per Run cap)` : "") +
       (report.counts.deferredByFolderLimit > 0
-        ? ` (${report.counts.deferredByFolderLimit} emails in ${report.counts.deferredBrands} top-level folders left for the next run by Max New Folders Per Run; run the sort again to continue)`
+        ? ` (${report.counts.deferredByFolderLimit} emails in ${report.counts.deferredBrands} top-level folders left for the next run by Max New Folders Per Run; ` +
+          (sequenceState === "continuing" ? "continuing automatically)" : "run the sort again to continue)")
         : "") +
       ` (${report.counts.guardSkipped} skipped by guards)`
     );
+    if (sequenceState === "continuing") {
+      loop.runs++;
+      loop.moved += report.counts.moved;
+      loop.foldersCreated += report.counts.foldersCreated;
+      scheduleSortContinuation(targetRootFolder, loop);
+    } else if (sequenceState) {
+      await finishSortSequence(report, targetRootFolder, loop, sequenceState);
+    }
   } catch (err) {
     // Surface WHERE the failure happened: Thunderbird's generic "An unexpected error occurred"
     // carries no context of its own.
@@ -3769,7 +3891,7 @@ async function runHierarchicalSort(targetRootFolder, options = {}) {
       report.error = err && err.message ? err.message : String(err);
       if (!isDryRun) {
         // Keep whatever was already moved undoable, and still report folder failures.
-        report.counts.undoEntries = await saveUndoJournal(targetRootFolder, undoMoves, createdPathsSet, true);
+        report.counts.undoEntries = await saveUndoJournal(targetRootFolder, undoMoves, createdPathsSet, true, appendUndo);
         await reportFolderCreateFailures(targetRootFolder.path);
       }
       await saveRunReport(report);
@@ -3780,6 +3902,7 @@ async function runHierarchicalSort(targetRootFolder, options = {}) {
     wrapped.cause = err;
     throw wrapped;
   } finally {
+    activeSortCount--;
     setStatusBadge(false);
   }
 }

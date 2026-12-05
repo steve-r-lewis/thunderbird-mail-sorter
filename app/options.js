@@ -21,6 +21,7 @@ const DEFAULT_SETTINGS = {
   moveBatchSize: 250,
   maxMessagesPerRun: 0,
   maxNewFoldersPerRun: 250,
+  autoContinueRuns: true,
   skipUnread: false,
   skipStarred: true,
   minAgeDays: 0,
@@ -69,6 +70,15 @@ const DEFAULT_SETTINGS = {
     "europe", "london", "intl", "gmt", "bst", "utc", "est", "pst", "welcome", "hello", "dear"
   ].join(", ")
 };
+
+/** "Max New Folders Per Run": 1..400 (missing = 250; the old "0 = unlimited" = 400). Mirrors background.js. */
+function clampFolderLimit(raw) {
+  if (raw === undefined || raw === null || raw === "") return 250;
+  const n = Math.floor(Number(raw));
+  if (Number.isNaN(n)) return 250;
+  if (n <= 0 || n > 400) return 400;
+  return n;
+}
 
 /**
  * Displays a transient confirmation or error message in the options toolbar.
@@ -130,7 +140,8 @@ async function populateForm(settings) {
   document.getElementById("yearSplitThreshold").value = settings.yearSplitThreshold || 0;
   document.getElementById("moveBatchSize").value = settings.moveBatchSize || 250;
   document.getElementById("maxMessagesPerRun").value = settings.maxMessagesPerRun || 0;
-  document.getElementById("maxNewFoldersPerRun").value = settings.maxNewFoldersPerRun ?? 250;
+  document.getElementById("maxNewFoldersPerRun").value = clampFolderLimit(settings.maxNewFoldersPerRun);
+  document.getElementById("autoContinueRuns").checked = settings.autoContinueRuns !== false;
 
   document.getElementById("skipUnread").checked = Boolean(settings.skipUnread);
   document.getElementById("skipStarred").checked = Boolean(settings.skipStarred);
@@ -177,10 +188,8 @@ function readForm() {
     yearSplitThreshold: Math.max(0, parseInt(document.getElementById("yearSplitThreshold").value, 10) || 0),
     moveBatchSize: Math.max(25, parseInt(document.getElementById("moveBatchSize").value, 10) || 250),
     maxMessagesPerRun: Math.max(0, parseInt(document.getElementById("maxMessagesPerRun").value, 10) || 0),
-    maxNewFoldersPerRun: (() => {
-      const v = parseInt(document.getElementById("maxNewFoldersPerRun").value, 10);
-      return Number.isNaN(v) ? 250 : Math.max(0, v);
-    })(),
+    maxNewFoldersPerRun: clampFolderLimit(document.getElementById("maxNewFoldersPerRun").value),
+    autoContinueRuns: document.getElementById("autoContinueRuns").checked,
     skipUnread: document.getElementById("skipUnread").checked,
     skipStarred: document.getElementById("skipStarred").checked,
     minAgeDays: Math.max(0, parseInt(document.getElementById("minAgeDays").value, 10) || 0),

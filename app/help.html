@@ -101,7 +101,7 @@
         <span style="color: var(--muted); font-size: 13px;">Canonical email organisation, startup catch-up, error reporting &amp; filter synthesis</span>
       </div>
       <div>
-        <span class="badge">v3.6.14</span>
+        <span class="badge">v3.6.15</span>
         <button id="openDashboardBtn" style="margin-left:8px;">Preview &amp; Filter Exporter</button>
         <button id="openSettingsBtn" style="margin-left:6px;">Open Settings</button>
       </div>
@@ -137,7 +137,8 @@
     <section class="card">
       <h2>4. Sorting a Large Inbox Over Several Runs</h2>
       <ul>
-        <li><strong>Max New Folders Per Run (default 250):</strong> Thunderbird can stop creating folders after a few hundred in one session. A live sort therefore takes whole top-level folders (each with all its sub-folders) until it reaches this many new folders, and leaves the rest in the Inbox. Run the sort again to carry on; folders that already exist don't count. A Dry-Run shows the whole plan and how many runs it will take.</li>
+        <li><strong>Max New Folders Per Run (default 250, at most 400):</strong> Thunderbird can stop creating folders after a few hundred in one session. A live sort therefore takes whole top-level folders (each with all its sub-folders) until it reaches this many new folders, and leaves the rest in the Inbox for the next run. Folders that already exist don't count. A Dry-Run shows the whole plan and how many runs it will take.</li>
+        <li><strong>Continue Automatically Until Done (on by default):</strong> the next run starts by itself until everything is sorted. One Thunderbird session makes at most 400 new folders in all; after that the sort pauses and the activity log says to restart Thunderbird. With <em>Startup Catch-Up</em> on, the sort then carries on by itself after the restart. A run with problems stops the sequence. <em>Undo Last Sort</em> reverts every run of the sequence at once.</li>
         <li><strong>Batches:</strong> Folders are created and emails moved about 50 new folders at a time. If Thunderbird stops creating folders part-way, the batches already done stay sorted and can be undone; only the unfinished batch's empty folders are removed. Restart Thunderbird and run the sort again to continue.</li>
       </ul>
     </section>
