@@ -1,4 +1,12 @@
-# Auto Hierarchical Sorter v3.6.11
+# Auto Hierarchical Sorter v3.6.12
+
+## Release Notes (v3.6.12)
+
+Safety fixes for everything that deletes folders (Prune Empty Folders, Unsort, Merge, Undo):
+
+* **A folder is deleted only if it is really empty.** Before, "empty" meant "the message list is empty and there are no direct sub-folders". If Thunderbird's index for a folder was out of date (common for deep folders that are rarely opened), a folder full of email looked empty and was deleted with its mail. Now a folder must also have no sub-folders at any depth, and Thunderbird's own message count must be 0. If either check fails or gives an error, the folder is kept.
+* **Merge can no longer target the folder's own sub-folder.** Merging a folder into one of its own sub-folders re-created its sub-folders under the destination again and again, nesting ever deeper. It is now refused with a warning.
+* **Unsort of one folder only prunes inside that folder.** Before, it also deleted empty folders anywhere else in the account.
 
 ## Release Notes (v3.6.11)
 
