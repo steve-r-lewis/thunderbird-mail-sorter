@@ -1,5 +1,5 @@
 /**
- * @fileoverview Background service script for Auto Hierarchical Sorter (v3.6.9).
+ * @fileoverview Background service script for Auto Hierarchical Sorter (v3.6.10).
  *
  * ============================================================================
  * ARCHITECTURE & STORAGE SCHEMA OVERVIEW (FOR HUMAN & MACHINE DEVELOPERS)
@@ -235,7 +235,9 @@ const BUILTIN_TOPIC_STOP_WORDS = new Set((
   // 3.6.9: contractions lose their apostrophe before this check ("You're" -> "youre")
   "youre youve youll youd weve theyre theyve theyll ive ill dont doesnt didnt cant wont isnt " +
   "arent wasnt werent shouldnt wouldnt couldnt hasnt havent hadnt heres whats thats theres whos " +
-  "wheres hows shes something anything everything nothing"
+  "wheres hows shes something anything everything nothing " +
+  // 3.6.10: "…posted something new, and it's getting attention"
+  "attention"
 ).split(" "));
 
 /** A brand folder needs this many emails before it is split into sender sub-folders. */

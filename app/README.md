@@ -1,4 +1,8 @@
-# Auto Hierarchical Sorter v3.6.9
+# Auto Hierarchical Sorter v3.6.10
+
+## Release Notes (v3.6.10)
+
+* **"Attention" is no longer a topic folder name:** Facebook's "… posted something new, and it's getting attention" emails no longer get a `…/Attention` sub-folder.
 
 ## Release Notes (v3.6.9)
 
