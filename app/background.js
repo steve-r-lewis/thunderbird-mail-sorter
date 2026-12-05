@@ -95,7 +95,7 @@ const DEFAULT_SETTINGS = {
     "zohocalendar = Zoho",
     "zohoaccounts = Zoho",
     "rol klingberg = Rol Klingberg",
-    "hang glider = Rol Klingberg"
+    "hang gliderdev = Rol Klingberg"
   ].join("\n"),
   relayDomains: [
     "zoom.us", "zohocalendar.com", "eventbrite.com", "eventbrite.co.uk",
@@ -740,7 +740,7 @@ const ONE_TIME_ALIASES = [
   // 3.6.13: Rol Klingberg's Patreon mail (bingo@patreon.com) joins his own folder.
   { id: "3.6.13-rol-klingberg", line: "rol klingberg = Rol Klingberg" },
   // 3.6.13: his "Hang gliderDEV (via Patreon)" mail too.
-  { id: "3.6.13-hang-glider", line: "hang glider = Rol Klingberg" }
+  { id: "3.6.13-hang-gliderdev", line: "hang gliderdev = Rol Klingberg" }
 ];
 
 /**
