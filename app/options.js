@@ -40,7 +40,8 @@ const DEFAULT_SETTINGS = {
     "om asnani = Outskill",
     "zohocalendar = Zoho",
     "zohoaccounts = Zoho",
-    "rol klingberg = Rol Klingberg"
+    "rol klingberg = Rol Klingberg",
+    "hang glider = Rol Klingberg"
   ].join("\n"),
   relayDomains: [
     "zoom.us", "zohocalendar.com", "eventbrite.com", "eventbrite.co.uk",

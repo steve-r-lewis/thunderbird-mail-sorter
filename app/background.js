@@ -94,7 +94,8 @@ const DEFAULT_SETTINGS = {
     "om asnani = Outskill",
     "zohocalendar = Zoho",
     "zohoaccounts = Zoho",
-    "rol klingberg = Rol Klingberg"
+    "rol klingberg = Rol Klingberg",
+    "hang glider = Rol Klingberg"
   ].join("\n"),
   relayDomains: [
     "zoom.us", "zohocalendar.com", "eventbrite.com", "eventbrite.co.uk",
@@ -737,7 +738,9 @@ async function openExtensionTab(pageName) {
 /** Alias lines added once to settings already saved by an older version. */
 const ONE_TIME_ALIASES = [
   // 3.6.13: Rol Klingberg's Patreon mail (bingo@patreon.com) joins his own folder.
-  { id: "3.6.13-rol-klingberg", line: "rol klingberg = Rol Klingberg" }
+  { id: "3.6.13-rol-klingberg", line: "rol klingberg = Rol Klingberg" },
+  // 3.6.13: his "Hang gliderDEV (via Patreon)" mail too.
+  { id: "3.6.13-hang-glider", line: "hang glider = Rol Klingberg" }
 ];
 
 /**
