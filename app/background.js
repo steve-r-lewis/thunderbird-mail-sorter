@@ -1,5 +1,5 @@
 /**
- * @fileoverview Background service script for Auto Hierarchical Sorter (v3.6.12).
+ * @fileoverview Background service script for Auto Hierarchical Sorter (v3.6.13).
  *
  * ============================================================================
  * ARCHITECTURE & STORAGE SCHEMA OVERVIEW (FOR HUMAN & MACHINE DEVELOPERS)
@@ -93,7 +93,8 @@ const DEFAULT_SETTINGS = {
   customAliases: [
     "om asnani = Outskill",
     "zohocalendar = Zoho",
-    "zohoaccounts = Zoho"
+    "zohoaccounts = Zoho",
+    "rol klingberg = Rol Klingberg"
   ].join("\n"),
   relayDomains: [
     "zoom.us", "zohocalendar.com", "eventbrite.com", "eventbrite.co.uk",
@@ -156,6 +157,17 @@ const BUILTIN_RELAY_DOMAINS = [
   "shopifyemail.com", "lemonsqueezy-mail.com", "patreon.com", "amazonses.com",
   "sendgrid.net", "mailgun.org", "sparkpostmail.com", "hubspotemail.net"
 ];
+
+/**
+ * Second-level labels used under two-letter country codes ("ebay.com.hk", "restec.or.jp",
+ * "nhs.net" excepted): with one of these, the brand sits at `parts[length - 3]` too.
+ */
+const COUNTRY_SECOND_LEVEL_LABELS = new Set([
+  "co", "com", "net", "org", "ac", "gov", "edu", "or", "ne", "go", "ltd", "plc", "sch", "nhs", "gob", "nic", "mil"
+]);
+
+/** Domain names too vague alone: they keep their ending ("notifications.gov.scot" -> "Gov.scot"). */
+const VAGUE_ROOT_LABELS = new Set(["gov", "com", "net", "org", "edu"]);
 
 /** Two-level country/entity TLDs where the registrable brand sits at `parts[length - 3]`. */
 const MULTI_PART_TLDS = new Set([
@@ -257,7 +269,11 @@ const SUBJECT_SPLIT_RULES = {
   /** Single-word topics shorter than this are ignored ("Its", "Due", "Big"). */
   minSingleWordLength: 4,
   /** A word is dropped in favour of a phrase containing it that covers this share of the word's messages. */
-  phrasePreference: 0.8
+  phrasePreference: 0.8,
+  /** A folder is split by "Channel: title" names when at least this share of its subjects have one. */
+  channelShare: 0.5,
+  /** At most this many channel sub-folders per folder in one run. */
+  maxChannelsPerFolder: 15
 };
 
 /** Folder-creation resilience: retry delays, and the circuit breaker that pauses creation. */
@@ -718,12 +734,47 @@ async function openExtensionTab(pageName) {
   await browser.tabs.create({ url });
 }
 
+/** Alias lines added once to settings already saved by an older version. */
+const ONE_TIME_ALIASES = [
+  // 3.6.13: Rol Klingberg's Patreon mail (bingo@patreon.com) joins his own folder.
+  { id: "3.6.13-rol-klingberg", line: "rol klingberg = Rol Klingberg" }
+];
+
+/**
+ * Appends each `ONE_TIME_ALIASES` line to the saved Custom Aliases unless it was added
+ * before (so deleting it in Settings sticks) or the pattern is already there.
+ * @returns {Promise<void>}
+ */
+async function applyOneTimeAliases() {
+  try {
+    const data = await browser.storage.local.get({ appliedAliasIds: [], customAliases: null });
+    const applied = new Set(Array.isArray(data.appliedAliasIds) ? data.appliedAliasIds : []);
+    let aliases = data.customAliases;
+    let changed = false;
+    for (const { id, line } of ONE_TIME_ALIASES) {
+      if (applied.has(id)) continue;
+      applied.add(id);
+      if (typeof aliases !== "string") continue; // never saved: the defaults already include it
+      const pattern = line.split("=")[0].trim().toLowerCase();
+      if (parseAliasRules(aliases).some((r) => r.pattern === pattern)) continue;
+      aliases = `${aliases.trim()}\n${line}`.trim();
+      changed = true;
+    }
+    const update = { appliedAliasIds: Array.from(applied) };
+    if (changed) update.customAliases = aliases;
+    await browser.storage.local.set(update);
+  } catch (err) {
+    console.warn("[AutoSorter][DEBUG] Could not add new default aliases", err);
+  }
+}
+
 /**
  * Cold-start initializer: loads settings, registers context menus, and triggers
  * startup catch-up if enabled.
  * @returns {Promise<void>}
  */
 async function initExtension() {
+  await applyOneTimeAliases();
   const stored = await browser.storage.local.get(DEFAULT_SETTINGS);
   RUNTIME = buildRuntimeConfig(stored);
   await rebuildContextMenus();
@@ -1889,7 +1940,9 @@ function parseAuthorAddress(author) {
   if (parts.length < 2) return null;
 
   const lastTwo = parts.slice(-2).join(".");
-  const rootIndex = MULTI_PART_TLDS.has(lastTwo) && parts.length >= 3
+  const countrySecondLevel = parts[parts.length - 1].length === 2 &&
+    COUNTRY_SECOND_LEVEL_LABELS.has(parts[parts.length - 2]);
+  const rootIndex = (MULTI_PART_TLDS.has(lastTwo) || countrySecondLevel) && parts.length >= 3
     ? parts.length - 3
     : parts.length - 2;
   let rootName = parts[rootIndex];
@@ -1906,7 +1959,8 @@ function parseAuthorAddress(author) {
 
   // A vague or very short name keeps its domain ending ("Judge.me", "Service.gov.uk").
   const rootLower = rootName.toLowerCase();
-  const brand = (rootName.length <= 2 || GENERIC_DOMAIN_WORDS.has(rootLower) || RUNTIME.stopWords.has(rootLower))
+  const brand = (rootName.length <= 2 || GENERIC_DOMAIN_WORDS.has(rootLower) || VAGUE_ROOT_LABELS.has(rootLower) ||
+    RUNTIME.stopWords.has(rootLower))
     ? rootLower.charAt(0).toUpperCase() + rootLower.slice(1) + "." + parts.slice(rootIndex + 1).join(".")
     : formatTitleTokens(rootName);
 
@@ -2325,9 +2379,10 @@ function resolveMessageIdentity(msg, parsed, existingFolderBySkel, identityGraph
   const aliasTarget = matchCustomAlias(msg, parsed);
   if (aliasTarget) {
     const fromDisp = parsed.displayName;
+    // A platform's mailbox name ("bingo" at patreon.com) is not a sender worth a sub-folder.
     const subSender = fromDisp && !isGenericRelayDisplay(fromDisp) && fromDisp.toLowerCase() !== aliasTarget.toLowerCase()
       ? formatTitleTokens(fromDisp)
-      : parsed.localPart;
+      : (isPlatformRelay(parsed.fullDomain) ? null : parsed.localPart);
     return { brand: aliasTarget, localPart: subSender, isAlias: true };
   }
 
@@ -2659,7 +2714,59 @@ function getPathContextTokens(rootFolder, folder) {
 }
 
 function isContextWord(word, contextTokens) {
-  return contextTokens.some((t) => t === word || (word.length >= 4 && t.includes(word)));
+  // "x-plane" inside X-Plane/ is the folder's own name too.
+  const bare = word.replace(/[^a-z0-9]/g, "");
+  return contextTokens.some((t) => t === word || t === bare || (word.length >= 4 && t.includes(word)) ||
+    (bare.length >= 4 && t.includes(bare)));
+}
+
+/**
+ * Rough word root, so word forms share one topic: "Updates"/"Updating"/"Update" -> "updat",
+ * "Delivered"/"Delivery" -> "deliver". Short words are left alone ("News").
+ * @param {string} word
+ * @returns {string}
+ */
+function topicStem(word) {
+  const lower = word.toLowerCase();
+  const m = lower.match(/^(.{4,}?)(ing|ed|es|s|y|e)$/);
+  return m ? m[1] : lower;
+}
+
+/** Generic "Prefix:" openings that are not a channel or show name. */
+const GENERIC_SUBJECT_PREFIXES = new Set([
+  "re", "fwd", "fw", "reminder", "webinar", "update", "updates", "important", "important notice", "notice",
+  "last chance", "final reminder", "final chance", "action required", "action needed", "new", "live", "now live",
+  "breaking", "alert", "correction", "urgent", "info", "news", "newsletter", "today", "tomorrow", "starting soon",
+  "just launched", "launching", "invitation", "invite", "save the date", "free", "sale", "offer", "special offer",
+  "register today", "register now", "last call", "ending soon", "ends today", "access granted", "welcome", "hi", "hello"
+]);
+
+/**
+ * The channel or show a subject comes from, when it is written "Channel: title"
+ * ("London Real: ...", "Robert F. Kennedy Jr.: ...") or '"Channel" adds 1 new video'.
+ * @param {string} subject
+ * @returns {string|null}
+ */
+function extractSubjectChannel(subject) {
+  if (!subject) return null;
+  const s = subject.replace(/^((re|fwd|fw)\s*:\s*)+/i, "").trim();
+  let name = null;
+  const quoted = s.match(/^["“]([^"”]{3,60})["”]\s+adds?\s+\d+\s+new\s+videos?/i);
+  if (quoted) {
+    name = quoted[1].split("|")[0];
+  } else {
+    const m = s.match(/^([^:|\[\]"“”]{3,40}?)\s*:\s+\S/);
+    if (m) name = m[1];
+  }
+  if (!name) return null;
+  name = name.replace(/[^\p{L}\p{N}\s.'&-]/gu, " ").replace(/\s+/g, " ").trim();
+  const words = name.split(" ");
+  if (name.length < 3 || words.length > 6) return null;
+  if (!/^[\p{Lu}\p{N}]/u.test(name)) return null; // a name starts with a capital or digit
+  const lower = name.toLowerCase();
+  if (GENERIC_SUBJECT_PREFIXES.has(lower) || RUNTIME.stopWords.has(lower) || BUILTIN_TOPIC_STOP_WORDS.has(lower)) return null;
+  if (/\d{3,}/.test(name)) return null;
+  return name;
 }
 
 /**
@@ -2669,7 +2776,51 @@ function isContextWord(word, contextTokens) {
  * @returns {{ topic: string, ids: number[] }[]}
  */
 function selectSubjectTopics(messages, contextTokens) {
-  const total = messages.length;
+  // A folder whose subjects mostly read "Channel: title" (Rumble) is split by channel first.
+  const channelOf = new Map();
+  for (const msg of messages) {
+    const ch = extractSubjectChannel(msg.subject);
+    if (ch && !ch.toLowerCase().split(" ").every((w) => isContextWord(w, contextTokens))) channelOf.set(msg.id, ch);
+  }
+  if (messages.length > 0 && channelOf.size >= messages.length * SUBJECT_SPLIT_RULES.channelShare) {
+    const byKey = new Map();
+    for (const [id, ch] of channelOf.entries()) {
+      const key = ch.toLowerCase();
+      if (!byKey.has(key)) byKey.set(key, { names: new Map(), ids: [] });
+      const g = byKey.get(key);
+      g.ids.push(id);
+      g.names.set(ch, (g.names.get(ch) || 0) + 1);
+    }
+    const channels = Array.from(byKey.values())
+      .filter((g) => g.ids.length >= RUNTIME.minSubjectCount && g.ids.length < messages.length)
+      .sort((a, b) => b.ids.length - a.ids.length)
+      .slice(0, SUBJECT_SPLIT_RULES.maxChannelsPerFolder);
+    if (channels.length >= 2) {
+      const selected = channels.map((g) => ({
+        topic: Array.from(g.names.entries()).sort((a, b) => b[1] - a[1])[0][0],
+        ids: g.ids
+      }));
+      const claimed = new Set(selected.flatMap((t) => t.ids));
+      const rest = messages.filter((m) => !claimed.has(m.id));
+      const taken = new Set(selected.map((t) => t.topic.toLowerCase()));
+      for (const t of selectWordTopics(rest, contextTokens, messages.length)) {
+        if (!taken.has(t.topic.toLowerCase())) selected.push(t);
+      }
+      return selected;
+    }
+  }
+  return selectWordTopics(messages, contextTokens, messages.length);
+}
+
+/**
+ * Word and two-word topics for `messages` (word forms of one root counted together).
+ * @param {Object[]} messages
+ * @param {string[]} contextTokens
+ * @param {number} folderTotal Size of the whole folder, for the coverage limits.
+ * @returns {{ topic: string, ids: number[] }[]}
+ */
+function selectWordTopics(messages, contextTokens, folderTotal) {
+  const total = folderTotal;
   const topicIds = new Map();
   const topicPosition = new Map(); // summed position in the subject, used to break ties
 
@@ -2683,6 +2834,26 @@ function selectSubjectTopics(messages, contextTokens) {
       topicIds.get(topic).add(msg.id);
       const pos = lowerSubject.indexOf(words[0]);
       topicPosition.set(topic, (topicPosition.get(topic) || 0) + (pos < 0 ? 999 : pos));
+    }
+  }
+
+  // Word forms of one root are one topic ("Updates" + "Updating", "Delivered" + "Delivery"),
+  // named after the most common form.
+  const byStem = new Map();
+  for (const topic of topicIds.keys()) {
+    const key = topic.split(" ").map(topicStem).join(" ");
+    if (!byStem.has(key)) byStem.set(key, []);
+    byStem.get(key).push(topic);
+  }
+  for (const forms of byStem.values()) {
+    if (forms.length < 2) continue;
+    forms.sort((a, b) => topicIds.get(b).size - topicIds.get(a).size);
+    const [keep, ...others] = forms;
+    for (const other of others) {
+      for (const id of topicIds.get(other)) topicIds.get(keep).add(id);
+      topicPosition.set(keep, topicPosition.get(keep) + topicPosition.get(other));
+      topicIds.delete(other);
+      topicPosition.delete(other);
     }
   }
 
@@ -3302,8 +3473,10 @@ async function runHierarchicalSort(targetRootFolder, options = {}) {
     // Pre-run sanity warnings
     const topLevelNew = toCreate.filter((n) => n.depth === 1).length;
     if (toCreate.length > 300 && (!folderLimit || folderLimit > 300) && !(isDryRun && deferredGroups.length > 0)) {
-      report.warnings.push(`This run will create ${toCreate.length} new folders (${topLevelNew} directly under ${targetRootFolder.name}). ` +
-        `Thunderbird can stop creating folders after a few hundred; consider setting "Max New Folders Per Run" to 250.`);
+      const limitText = folderLimit ? `is set to ${folderLimit}` : "is 0 (no limit)";
+      report.warnings.push(`This run will create ${toCreate.length} new folders (${topLevelNew} directly under ${targetRootFolder.name}) ` +
+        `in one go, because "Max New Folders Per Run" ${limitText}. Thunderbird can stop creating folders after a few ` +
+        `hundred; a limit of 250 would spread this over ${countRunsNeeded(brandGroups, 250)} runs.`);
     }
     const risky = toCreate.map((n) => [n.path, describeRiskyFolderName(n.name)]).filter(([, why]) => why);
     if (risky.length > 0) {
