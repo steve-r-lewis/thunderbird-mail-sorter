@@ -39,7 +39,9 @@ const DEFAULT_SETTINGS = {
   customAliases: [
     "om asnani = Outskill",
     "zohocalendar = Zoho",
-    "zohoaccounts = Zoho"
+    "zohoaccounts = Zoho",
+    "rol klingberg = Rol Klingberg",
+    "hang gliderdev = Rol Klingberg"
   ].join("\n"),
   relayDomains: [
     "zoom.us", "zohocalendar.com", "eventbrite.com", "eventbrite.co.uk",

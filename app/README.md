@@ -1,4 +1,16 @@
-# Auto Hierarchical Sorter v3.6.12
+# Auto Hierarchical Sorter v3.6.13
+
+## Release Notes (v3.6.13)
+
+From the second Dry-Run (4,034 emails, 359 new folders):
+
+* **Clearer folder-limit warning:** it now says what "Max New Folders Per Run" is set to (0 = no limit, or a value over 300) and how many runs a limit of 250 would take, instead of suggesting a value that looked already set.
+* **Matching folder counts:** the Dry-Run Preview's "New Folders" now includes new parent folders that only hold sub-folders, so it matches the Run Report (359, not 352).
+* **Country web addresses:** `ebay.com.hk` is filed under Ebay (not "Com"), `restec.or.jp` joins Restec (not "Or.jp"), and `notifications.gov.scot` becomes "Gov.scot" (not "Gov"). Any address ending in `com`, `co`, `or`, `ne`, `go`, `ac`, `gov`, `org`, `net`, `edu` plus a two-letter country code is handled.
+* **Channels as folders:** a folder whose subjects mostly read "Channel: title" (Rumble) is split by channel: `Rumble/London Real`, `Rumble/Kim Iversen`, `Rumble/The Jimmy Dore Show`, rather than by stray words like "Real", "Robert" or "Show". '"Channel" adds 1 new video' emails count too.
+* **Word forms share one folder:** "Updates" and "Updating" (Coinbase), "Delivered" and "Delivery" (eBay) become one topic, named after the most common form.
+* **No sub-folder named after its own brand:** no more `X-Plane/X-plane`.
+* **Rol Klingberg:** the alias `rol klingberg = Rol Klingberg` is added to Custom Aliases (once; delete it in Settings if not wanted), so his Patreon emails (`bingo@patreon.com`) join `/Inbox/Rol Klingberg` instead of `Patreon/Bingo`. `hang gliderdev = Rol Klingberg` is added the same way (it matches only his sender name, not subjects mentioning hang gliders), so "Hang gliderDEV (via Patreon)" emails join him too instead of `/Inbox/Hang glider DEV`. An alias on a platform address no longer creates a sub-folder from the mailbox name ("Bingo").
 
 ## Release Notes (v3.6.12)
 
