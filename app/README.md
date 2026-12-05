@@ -1,4 +1,14 @@
-# Auto Hierarchical Sorter v3.6.14
+# Auto Hierarchical Sorter v3.6.15
+
+## Release Notes (v3.6.15)
+
+- **Max New Folders Per Run is capped at 400.** Valid values are 1–400 (default 250). A saved 0 ("unlimited") or anything above 400 is treated as 400. The "more than 300 folders in one go" warning is gone, because a run can no longer go that high unchecked.
+- **Continue Automatically Until Done** (new setting, on by default). After a clean live run that left emails for later, the next run starts by itself 3 seconds later, until everything is sorted.
+  - One Thunderbird session makes at most 400 new folders in all. When that is reached the sort pauses and the activity log says to restart Thunderbird. With Startup Catch-Up on, the sort carries on by itself after the restart; otherwise run the sort again.
+  - Any run with problems stops the sequence, so you can read the Run Report first.
+  - Dry-Run never continues automatically.
+  - All runs in a sequence share one undo record: **Undo Last Sort** reverts every run at once.
+  - The activity log and Run Report show a summary of the whole sequence (runs, emails moved, new folders, emails left).
 
 ## Release Notes (v3.6.14)
 
