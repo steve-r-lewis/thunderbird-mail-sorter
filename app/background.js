@@ -1,5 +1,5 @@
 /**
- * @fileoverview Background service script for Auto Hierarchical Sorter (v3.6.15).
+ * @fileoverview Background service script for Auto Hierarchical Sorter (v3.6.16).
  *
  * ============================================================================
  * ARCHITECTURE & STORAGE SCHEMA OVERVIEW (FOR HUMAN & MACHINE DEVELOPERS)
@@ -33,7 +33,10 @@
  *    - `activityLog`: `Array<{ timestamp: number, action: string, target: string, summary: string }>`
  *      (capped at 75 most recent entries).
  *    - `lastIssue`: `{ timestamp: number, level: "Error"|"Warning", target: string, summary: string } | null`
- *    - `lastDryRunPlan`: `{
+ *    - `lastDryRunPlan`: the latest Dry-Run, shown in the Preview panel and applied by
+ *      `APPLY_STAGED_PREVIEW`. `kind` is "sort" (below), "unsort", "prune" or "merge"
+ *      (see `stageDryRunPlan`). A sort plan is `{
+ *        kind: "sort",
  *        timestamp: number,
  *        rootPath: string,
  *        rootFolder: { accountId: string, path: string, name: string, type?: string },
@@ -835,8 +838,31 @@ function rebuildContextMenus() {
   return menuRebuildQueue;
 }
 
+/** Title of the "merge here" menu item for the current marked folder and Dry-Run state. */
+function mergeTargetMenuTitle() {
+  const base = markedSourceFolder
+    ? `Remediation: Merge "${markedSourceFolder.name}" Here & Delete Empty`
+    : "Remediation: Merge Marked Folder Here & Delete Empty";
+  return RUNTIME.dryRunMode ? `${base} [DRY RUN PREVIEW]` : base;
+}
+
 async function executeRebuildContextMenus() {
   await browser.menus.removeAll();
+
+  // Always shown, whatever else is hidden: every action below follows this toggle.
+  browser.menus.create({
+    id: "dry-run-toggle",
+    type: "checkbox",
+    title: "Dry-Run (Preview Only, Changes Nothing)",
+    checked: Boolean(RUNTIME.dryRunMode),
+    contexts: ["folder_pane"]
+  });
+
+  browser.menus.create({
+    id: "sep-dry-run",
+    type: "separator",
+    contexts: ["folder_pane"]
+  });
 
   browser.menus.create({
     id: "auto-sort-tree",
@@ -877,9 +903,7 @@ async function executeRebuildContextMenus() {
 
     browser.menus.create({
       id: "merge-into-target",
-      title: markedSourceFolder
-        ? `Remediation: Merge "${markedSourceFolder.name}" Here & Delete Empty`
-        : "Remediation: Merge Marked Folder Here & Delete Empty",
+      title: mergeTargetMenuTitle(),
       contexts: ["folder_pane"],
       enabled: Boolean(markedSourceFolder)
     });
@@ -968,11 +992,7 @@ browser.runtime.onMessage.addListener(async (msg) => {
     return { ok: true };
   }
   if (msg.type === "APPLY_STAGED_PREVIEW") {
-    const data = await browser.storage.local.get({ lastDryRunPlan: null });
-    if (data.lastDryRunPlan?.rootFolder) {
-      await runHierarchicalSort(data.lastDryRunPlan.rootFolder, { forceLive: true });
-      await browser.storage.local.set({ lastDryRunPlan: null });
-    }
+    await applyStagedDryRunPlan();
     return { ok: true };
   }
 });
@@ -989,6 +1009,12 @@ browser.messages.onNewMailReceived.addListener((folder) => {
 });
 
 browser.menus.onClicked.addListener(async (info) => {
+  if (info.menuItemId === "dry-run-toggle") {
+    // Saving the setting rebuilds the menu (storage.onChanged), so the tick and the
+    // "[DRY RUN PREVIEW]" titles always match the stored state.
+    await browser.storage.local.set({ dryRunMode: Boolean(info.checked) });
+    return;
+  }
   if (info.menuItemId === "open-options") {
     await browser.runtime.openOptionsPage();
     return;
@@ -1028,10 +1054,11 @@ browser.menus.onClicked.addListener(async (info) => {
     }
   } else if (info.menuItemId === "unsort-to-inbox") {
     try {
+      const unsortOptions = { dryRun: RUNTIME.dryRunMode };
       if (selectedAccount) {
-        await unsortAccountToInbox(selectedAccount.id);
+        await unsortAccountToInbox(selectedAccount.id, { ...unsortOptions, accountName: selectedAccount.name });
       } else if (selectedFolder) {
-        await unsortSubtreeToInbox(selectedFolder);
+        await unsortSubtreeToInbox(selectedFolder, unsortOptions);
       }
     } catch (err) {
       await reportIssue("Error", selectedFolder?.path || selectedAccount?.name || "Unsort", "Unsort to Inbox failed", err);
@@ -1039,7 +1066,7 @@ browser.menus.onClicked.addListener(async (info) => {
     }
   } else if (info.menuItemId === "prune-empty-folders") {
     try {
-      await runStandalonePruneEmptyBranches(selectedAccount, selectedFolder);
+      await runStandalonePruneEmptyBranches(selectedAccount, selectedFolder, { dryRun: RUNTIME.dryRunMode });
     } catch (err) {
       await reportIssue("Error", selectedFolder?.path || selectedAccount?.name || "Prune", "Prune Empty Folders failed", err);
       setStatusBadge(false);
@@ -1051,7 +1078,7 @@ browser.menus.onClicked.addListener(async (info) => {
     }
     markedSourceFolder = selectedFolder;
     await browser.menus.update("merge-into-target", {
-      title: `Remediation: Merge "${selectedFolder.name}" Here & Delete Empty`,
+      title: mergeTargetMenuTitle(),
       enabled: true
     });
   } else if (info.menuItemId === "merge-into-target" && markedSourceFolder && selectedFolder) {
@@ -1060,10 +1087,10 @@ browser.menus.onClicked.addListener(async (info) => {
       return;
     }
     try {
-      await mergeFolderIntoTarget(markedSourceFolder, selectedFolder);
+      await mergeFolderIntoTarget(markedSourceFolder, selectedFolder, { dryRun: RUNTIME.dryRunMode });
       markedSourceFolder = null;
       await browser.menus.update("merge-into-target", {
-        title: "Remediation: Merge Marked Folder Here & Delete Empty",
+        title: mergeTargetMenuTitle(),
         enabled: false
       });
     } catch (err) {
@@ -1072,6 +1099,79 @@ browser.menus.onClicked.addListener(async (info) => {
     }
   }
 });
+
+// ============================================================================
+// Dry-Run Staging & Apply (sort, unsort, prune, merge)
+// ============================================================================
+
+/** The parts of a folder that identify it again later (`findFolderByPath`). */
+function storedFolderRef(folder) {
+  if (!folder) return null;
+  return { accountId: folder.accountId, path: folder.path, name: folder.name, type: folder.type };
+}
+
+/**
+ * Saves a non-sort Dry-Run as `lastDryRunPlan` so the Preview panel shows it with
+ * "Apply These Changes Now", then opens the Preview tab.
+ * @param {Object} plan `{ kind: "unsort"|"prune"|"merge", ... }`
+ */
+async function stageDryRunPlan(plan) {
+  await browser.storage.local.set({ lastDryRunPlan: { timestamp: Date.now(), ...plan } });
+  await openExtensionTab("dashboard.html");
+}
+
+/** Finds a stored folder again in the live tree; reports and returns null when it has gone. */
+async function resolveStoredFolder(ref, what) {
+  if (!ref?.accountId || !ref.path) return null;
+  const folder = await findFolderByPath(ref.accountId, ref.path);
+  if (!folder) {
+    await reportIssue("Warning", ref.path, `Cannot apply the Dry-Run: the ${what} folder no longer exists`);
+  }
+  return folder;
+}
+
+/**
+ * Runs the staged Dry-Run for real ("Apply These Changes Now"). The live action
+ * re-reads the mailbox, so it does what is right now, which is normally what was previewed.
+ * @returns {Promise<void>}
+ */
+async function applyStagedDryRunPlan() {
+  const data = await browser.storage.local.get({ lastDryRunPlan: null });
+  const plan = data.lastDryRunPlan;
+  if (!plan) return;
+  const kind = plan.kind || "sort";
+
+  try {
+    if (kind === "sort") {
+      if (!plan.rootFolder) return;
+      await runHierarchicalSort(plan.rootFolder, { forceLive: true });
+    } else if (kind === "unsort") {
+      if (plan.scope === "account") {
+        await unsortAccountToInbox(plan.accountId, { dryRun: false, accountName: plan.targetName });
+      } else {
+        const folder = await resolveStoredFolder(plan.targetFolder, "unsorted");
+        if (folder) await unsortSubtreeToInbox(folder, { dryRun: false });
+      }
+    } else if (kind === "prune") {
+      if (plan.scope === "account") {
+        await runStandalonePruneEmptyBranches({ id: plan.accountId, name: plan.targetName }, null, { dryRun: false });
+      } else {
+        const folder = await resolveStoredFolder(plan.targetFolder, "pruned");
+        if (folder) await runStandalonePruneEmptyBranches(null, folder, { dryRun: false });
+      }
+    } else if (kind === "merge") {
+      const source = await resolveStoredFolder(plan.sourceFolder, "source");
+      const dest = source ? await resolveStoredFolder(plan.destFolder, "destination") : null;
+      if (source && dest) await mergeFolderIntoTarget(source, dest, { dryRun: false });
+    }
+  } catch (err) {
+    await reportIssue("Error", plan.rootPath || plan.targetName || "Apply", `Applying the ${kind} Dry-Run failed`, err);
+    setStatusBadge(false);
+  } finally {
+    // A sort that continues automatically keeps running; the plan itself is spent.
+    await browser.storage.local.set({ lastDryRunPlan: null });
+  }
+}
 
 // ============================================================================
 // Surgical Undo Last Sort
@@ -1373,14 +1473,17 @@ async function collectSafeSubtree(rootFolder) {
  * @param {string} accountId
  * @returns {Promise<void>}
  */
-async function unsortAccountToInbox(accountId) {
+async function unsortAccountToInbox(accountId, options = {}) {
   const inboxFolder = await findAccountInbox(accountId);
   if (!inboxFolder) {
     await reportIssue("Error", accountId, "Could not locate account Inbox for unsort");
     return;
   }
   const allSafeFolders = await collectSafeAccountFolders(accountId);
-  await executeUnsortToInbox(allSafeFolders, inboxFolder);
+  await executeUnsortToInbox(allSafeFolders, inboxFolder, null, {
+    dryRun: Boolean(options.dryRun),
+    stage: { scope: "account", accountId, targetName: options.accountName || accountId }
+  });
 }
 
 /**
@@ -1388,7 +1491,7 @@ async function unsortAccountToInbox(accountId) {
  * @param {Object} targetFolder
  * @returns {Promise<void>}
  */
-async function unsortSubtreeToInbox(targetFolder) {
+async function unsortSubtreeToInbox(targetFolder, options = {}) {
   if (isProtectedSpecialFolder(targetFolder)) {
     await reportIssue("Warning", targetFolder.path, "Skipped unsorting a protected folder");
     return;
@@ -1399,7 +1502,15 @@ async function unsortSubtreeToInbox(targetFolder) {
     return;
   }
   const allSafeFolders = await collectSafeSubtree(targetFolder);
-  await executeUnsortToInbox(allSafeFolders, inboxFolder, targetFolder);
+  await executeUnsortToInbox(allSafeFolders, inboxFolder, targetFolder, {
+    dryRun: Boolean(options.dryRun),
+    stage: {
+      scope: "folder",
+      accountId: targetFolder.accountId,
+      targetName: targetFolder.name,
+      targetFolder: storedFolderRef(targetFolder)
+    }
+  });
 }
 
 /**
@@ -1409,8 +1520,9 @@ async function unsortSubtreeToInbox(targetFolder) {
  * @param {Object} inboxFolder
  * @returns {Promise<void>}
  */
-async function executeUnsortToInbox(candidateFolders, inboxFolder, scopeRootFolder = null) {
-  setStatusBadge(true, "Unsorting to Inbox...");
+async function executeUnsortToInbox(candidateFolders, inboxFolder, scopeRootFolder = null, options = {}) {
+  const isDryRun = Boolean(options.dryRun);
+  setStatusBadge(true, isDryRun ? "Previewing unsort..." : "Unsorting to Inbox...");
   try {
     const deepestFirst = candidateFolders
       .filter((f) => f.path !== inboxFolder.path && f.type !== "inbox" && !isProtectedSpecialFolder(f))
@@ -1419,35 +1531,55 @@ async function executeUnsortToInbox(candidateFolders, inboxFolder, scopeRootFold
     let totalMoved = 0;
     let totalFailed = 0;
     let deletedFolders = 0;
+    const moveEntries = [];
 
     for (const folder of deepestFirst) {
       const msgs = await getAllMessagesInFolder(folder);
       if (msgs.length > 0) {
         const ids = msgs.map((m) => m.id);
-        if (!RUNTIME.dryRunMode) {
+        if (!isDryRun) {
           const res = await moveMessagesInChunks(ids, inboxFolder, "Unsorting");
           totalMoved += res.movedCount;
           totalFailed += res.failedCount;
         } else {
           totalMoved += ids.length;
+          moveEntries.push({
+            fromPath: folder.path,
+            count: ids.length,
+            sampleSubjects: msgs.slice(0, 3).map((m) => m.subject || "(No Subject)")
+          });
         }
       }
     }
 
     // Re-query the live account folder tree and prune empty branches strictly leaf-to-root.
     // Only inside what was unsorted: empty folders elsewhere in the account are left alone.
+    // A Dry-Run moved nothing, so it counts the folders it would have emptied as empty.
     const pruneResult = await pruneEmptyBranches(inboxFolder.accountId, scopeRootFolder, {
-      dryRun: RUNTIME.dryRunMode
+      dryRun: isDryRun,
+      assumeEmptyPaths: isDryRun ? new Set(deepestFirst.map((f) => f.path)) : null
     });
     deletedFolders = pruneResult.deletedCount;
 
     await appendActivityLog(
-      RUNTIME.dryRunMode ? "Dry-Run Unsort" : "Unsort",
+      isDryRun ? "Dry-Run Unsort" : "Unsort",
       inboxFolder.path,
-      `${RUNTIME.dryRunMode ? "Would move" : "Moved"} ${totalMoved} messages to Inbox` +
+      `${isDryRun ? "Would move" : "Moved"} ${totalMoved} messages to Inbox` +
       (totalFailed > 0 ? ` (${totalFailed} failed)` : "") +
-      `, ${RUNTIME.dryRunMode ? "would prune" : "pruned"} ${deletedFolders} empty folders`
+      `, ${isDryRun ? "would prune" : "pruned"} ${deletedFolders} empty folders`
     );
+
+    if (isDryRun) {
+      await stageDryRunPlan({
+        kind: "unsort",
+        ...(options.stage || { scope: "account", accountId: inboxFolder.accountId, targetName: inboxFolder.accountId }),
+        rootPath: scopeRootFolder ? scopeRootFolder.path : inboxFolder.path,
+        inboxPath: inboxFolder.path,
+        moveCount: totalMoved,
+        moves: moveEntries,
+        prunedPaths: pruneResult.prunedPaths
+      });
+    }
   } finally {
     setStatusBadge(false);
   }
@@ -1515,11 +1647,13 @@ function flattenFolderTree(list) {
  *
  * @param {string} accountId
  * @param {Object|null} [scopeRootFolder=null] Optional subtree root; null prunes the full account.
- * @param {{ dryRun?: boolean }} [options={}]
+ * @param {{ dryRun?: boolean, assumeEmptyPaths?: Set<string>|null }} [options={}]
+ *   `assumeEmptyPaths` (Dry-Run only): folders whose mail the previewed action would move out.
  * @returns {Promise<{ deletedCount: number, prunedPaths: string[] }>}
  */
 async function pruneEmptyBranches(accountId, scopeRootFolder = null, options = {}) {
   const isDryRun = Boolean(options.dryRun);
+  const assumeEmpty = options.assumeEmptyPaths || null;
   const prunedPaths = [];
   const virtualDeleted = new Set();
 
@@ -1537,8 +1671,10 @@ async function pruneEmptyBranches(accountId, scopeRootFolder = null, options = {
         if (isDryRun) {
           // Simulate the collapse: a folder counts as empty once everything below it would go.
           const folderRef = folder.id || folder;
-          const remainingMsgs = await getAllMessagesInFolder(folderRef);
-          if (remainingMsgs.length > 0) continue;
+          if (!assumeEmpty || !assumeEmpty.has(folder.path)) {
+            const remainingMsgs = await getAllMessagesInFolder(folderRef);
+            if (remainingMsgs.length > 0) continue;
+          }
           const allSubs = flattenFolderTree(await browser.folders.getSubFolders(folderRef, true));
           if (allSubs.some((sub) => !virtualDeleted.has(sub.path))) continue;
         } else {
@@ -1575,7 +1711,8 @@ async function pruneEmptyBranches(accountId, scopeRootFolder = null, options = {
  * @param {Object|null} selectedFolder
  * @returns {Promise<void>}
  */
-async function runStandalonePruneEmptyBranches(selectedAccount, selectedFolder) {
+async function runStandalonePruneEmptyBranches(selectedAccount, selectedFolder, options = {}) {
+  const isDryRun = Boolean(options.dryRun);
   if (selectedFolder && isProtectedSpecialFolder(selectedFolder)) {
     await reportIssue("Warning", selectedFolder.path, "Cannot prune a protected special folder");
     return;
@@ -1589,14 +1726,26 @@ async function runStandalonePruneEmptyBranches(selectedAccount, selectedFolder) 
 
   try {
     const result = await pruneEmptyBranches(accountId, selectedFolder || null, {
-      dryRun: RUNTIME.dryRunMode
+      dryRun: isDryRun
     });
 
     await appendActivityLog(
-      RUNTIME.dryRunMode ? "Dry-Run Prune" : "Prune Empty",
+      isDryRun ? "Dry-Run Prune" : "Prune Empty",
       targetLabel,
-      `${RUNTIME.dryRunMode ? "Would prune" : "Pruned"} ${result.deletedCount} empty folder(s) leaf-to-root`
+      `${isDryRun ? "Would prune" : "Pruned"} ${result.deletedCount} empty folder(s) leaf-to-root`
     );
+
+    if (isDryRun) {
+      await stageDryRunPlan({
+        kind: "prune",
+        scope: selectedFolder ? "folder" : "account",
+        accountId,
+        targetName: selectedFolder ? selectedFolder.name : targetLabel,
+        targetFolder: storedFolderRef(selectedFolder),
+        rootPath: targetLabel,
+        prunedPaths: result.prunedPaths
+      });
+    }
   } finally {
     setStatusBadge(false);
   }
@@ -1633,7 +1782,8 @@ async function recordLearnedAlias(sourceName, targetName) {
  * @param {Object} destParentFolder
  * @returns {Promise<void>}
  */
-async function mergeFolderIntoTarget(sourceFolder, destParentFolder) {
+async function mergeFolderIntoTarget(sourceFolder, destParentFolder, options = {}) {
+  const isDryRun = Boolean(options.dryRun);
   if (isProtectedSpecialFolder(sourceFolder) || sourceFolder.type === "inbox") return;
   // Merging a folder into itself or one of its own sub-folders never finishes: each level
   // re-creates the source's sub-folders under the destination, nesting ever deeper.
@@ -1643,29 +1793,51 @@ async function mergeFolderIntoTarget(sourceFolder, destParentFolder) {
     return;
   }
 
-  setStatusBadge(true, `Merging ${sourceFolder.name}...`);
+  setStatusBadge(true, `${isDryRun ? "Previewing merge of" : "Merging"} ${sourceFolder.name}...`);
   try {
     const directMsgs = await getAllMessagesInFolder(sourceFolder);
     let movedCount = 0;
     let failedCount = 0;
+    // Dry-Run only: what would move where, and which folders would be removed once empty.
+    const moveEntries = [];
+    const removedPaths = [];
+    const previewMove = (fromPath, toPath, msgs, isNewFolder) => {
+      if (msgs.length === 0) return;
+      moveEntries.push({
+        fromPath,
+        toPath,
+        isNewFolder,
+        count: msgs.length,
+        sampleSubjects: msgs.slice(0, 3).map((m) => m.subject || "(No Subject)")
+      });
+    };
 
     if (directMsgs.length > 0) {
-      if (!RUNTIME.dryRunMode) {
+      if (!isDryRun) {
         const res = await moveMessagesInChunks(directMsgs.map((m) => m.id), destParentFolder, "Merging");
         movedCount += res.movedCount;
         failedCount += res.failedCount;
       } else {
         movedCount += directMsgs.length;
+        previewMove(sourceFolder.path, destParentFolder.path, directMsgs, false);
       }
     }
 
+    // `dstParent` is a real folder, or in a Dry-Run `{ path, exists }` for one that may not exist yet.
     async function mergeChildren(srcParent, dstParent) {
       const children = await browser.folders.getSubFolders(srcParent, false);
       for (const child of children) {
         if (isProtectedSpecialFolder(child)) continue;
         const childMsgs = await getAllMessagesInFolder(child);
-        if (RUNTIME.dryRunMode) {
+        if (isDryRun) {
+          const existing = dstParent.exists ? await findExistingChild(dstParent.folder, child.name) : null;
+          const dstChild = existing
+            ? { path: existing.path, exists: true, folder: existing }
+            : { path: `${dstParent.path}/${child.name}`, exists: false, folder: null };
           movedCount += childMsgs.length;
+          previewMove(child.path, dstChild.path, childMsgs, !existing);
+          await mergeChildren(child, dstChild);
+          removedPaths.push(child.path);
           continue;
         }
 
@@ -1685,9 +1857,12 @@ async function mergeFolderIntoTarget(sourceFolder, destParentFolder) {
       }
     }
 
-    await mergeChildren(sourceFolder, destParentFolder);
+    await mergeChildren(
+      sourceFolder,
+      isDryRun ? { path: destParentFolder.path, exists: true, folder: destParentFolder } : destParentFolder
+    );
 
-    if (!RUNTIME.dryRunMode) {
+    if (!isDryRun) {
       try {
         const res = await removeFolderIfReallyEmpty(sourceFolder.accountId, sourceFolder);
         if (!res.removed && res.reason !== "not found") {
@@ -1697,15 +1872,31 @@ async function mergeFolderIntoTarget(sourceFolder, destParentFolder) {
         await reportIssue("Warning", sourceFolder.path, "Could not delete source folder after merge", err);
       }
       await recordLearnedAlias(sourceFolder.name, destParentFolder.name);
+    } else {
+      removedPaths.push(sourceFolder.path);
     }
 
     await appendActivityLog(
-      RUNTIME.dryRunMode ? "Dry-Run Merge" : "Merge",
+      isDryRun ? "Dry-Run Merge" : "Merge",
       `${sourceFolder.name} → ${destParentFolder.name}`,
-      `${RUNTIME.dryRunMode ? "Would consolidate" : "Consolidated"} ${movedCount} messages` +
+      `${isDryRun ? "Would consolidate" : "Consolidated"} ${movedCount} messages` +
       (failedCount > 0 ? ` (${failedCount} failed)` : "") +
-      `${RUNTIME.autoLearnOnMerge && !RUNTIME.dryRunMode ? " & learned alias" : ""}`
+      `${RUNTIME.autoLearnOnMerge && !isDryRun ? " & learned alias" : ""}`
     );
+
+    if (isDryRun) {
+      await stageDryRunPlan({
+        kind: "merge",
+        rootPath: `${sourceFolder.path} → ${destParentFolder.path}`,
+        targetName: `${sourceFolder.name} → ${destParentFolder.name}`,
+        sourceFolder: storedFolderRef(sourceFolder),
+        destFolder: storedFolderRef(destParentFolder),
+        moveCount: movedCount,
+        moves: moveEntries,
+        prunedPaths: removedPaths,
+        learnsAlias: Boolean(RUNTIME.autoLearnOnMerge)
+      });
+    }
   } finally {
     setStatusBadge(false);
   }
@@ -3606,6 +3797,7 @@ async function runHierarchicalSort(targetRootFolder, options = {}) {
       report.checks.push({ name: "Folder-creation test", ok: true, detail: "Not run in Dry-Run (it runs at the start of every live run)." });
       await browser.storage.local.set({
         lastDryRunPlan: {
+          kind: "sort",
           timestamp: Date.now(),
           rootPath: targetRootFolder.path,
           rootFolder: { accountId: targetRootFolder.accountId, path: targetRootFolder.path, name: targetRootFolder.name, type: targetRootFolder.type },
