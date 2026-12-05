@@ -101,7 +101,7 @@
         <span style="color: var(--muted); font-size: 13px;">Canonical email organisation, startup catch-up, error reporting &amp; filter synthesis</span>
       </div>
       <div>
-        <span class="badge">v3.6.15</span>
+        <span class="badge">v3.6.16</span>
         <button id="openDashboardBtn" style="margin-left:8px;">Preview &amp; Filter Exporter</button>
         <button id="openSettingsBtn" style="margin-left:6px;">Open Settings</button>
       </div>
@@ -135,7 +135,16 @@
     </section>
 
     <section class="card">
-      <h2>4. Sorting a Large Inbox Over Several Runs</h2>
+      <h2>4. Dry-Run: Preview Before Changing Anything</h2>
+      <ul>
+        <li><strong>The toggle:</strong> <em>Dry-Run (Preview Only, Changes Nothing)</em> is the first item of the folder right-click menu and is always shown. A tick means it is on. Click it to switch it on or off. While it is on, the actions below it are marked <code>[DRY RUN PREVIEW]</code>.</li>
+        <li><strong>What it covers:</strong> Auto-Sort, Unsort All Subfolders, Prune Empty Folders and Merge all follow the toggle. Automatic sorts of new mail and Startup Catch-Up follow it too.</li>
+        <li><strong>Preview &amp; Apply:</strong> each Dry-Run opens the Preview tab and shows what would happen: the emails that would move and the folders that would be created or removed. <strong>Apply … Now</strong> then does it for real, whatever the toggle says. The real run looks at your mailbox again, so mail that arrived after the preview is included.</li>
+      </ul>
+    </section>
+
+    <section class="card">
+      <h2>5. Sorting a Large Inbox Over Several Runs</h2>
       <ul>
         <li><strong>Max New Folders Per Run (default 250, at most 400):</strong> Thunderbird can stop creating folders after a few hundred in one session. A live sort therefore takes whole top-level folders (each with all its sub-folders) until it reaches this many new folders, and leaves the rest in the Inbox for the next run. Folders that already exist don't count. A Dry-Run shows the whole plan and how many runs it will take.</li>
         <li><strong>Continue Automatically Until Done (on by default):</strong> the next run starts by itself until everything is sorted. One Thunderbird session makes at most 400 new folders in all; after that the sort pauses and the activity log says to restart Thunderbird. With <em>Startup Catch-Up</em> on, the sort then carries on by itself after the restart. A run with problems stops the sequence. <em>Undo Last Sort</em> reverts every run of the sequence at once.</li>
