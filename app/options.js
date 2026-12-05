@@ -35,7 +35,6 @@ const DEFAULT_SETTINGS = {
   quietHoursStart: "09:00",
   quietHoursEnd: "17:30",
   autoSortAccountIds: [],
-  dryRunMode: false,
   showDestructiveMenus: true,
   customAliases: [
     "om asnani = Outskill",
@@ -157,7 +156,6 @@ async function populateForm(settings) {
   document.getElementById("quietHoursStart").value = settings.quietHoursStart || "09:00";
   document.getElementById("quietHoursEnd").value = settings.quietHoursEnd || "17:30";
 
-  document.getElementById("dryRunMode").checked = Boolean(settings.dryRunMode);
   document.getElementById("showDestructiveMenus").checked = Boolean(settings.showDestructiveMenus);
 
   document.getElementById("customAliases").value = settings.customAliases || "";
@@ -203,7 +201,6 @@ function readForm() {
     quietHoursStart: document.getElementById("quietHoursStart").value || "09:00",
     quietHoursEnd: document.getElementById("quietHoursEnd").value || "17:30",
     autoSortAccountIds: checkedAccountIds,
-    dryRunMode: document.getElementById("dryRunMode").checked,
     showDestructiveMenus: document.getElementById("showDestructiveMenus").checked,
     customAliases: document.getElementById("customAliases").value.trim(),
     relayDomains: document.getElementById("relayDomains").value.trim(),

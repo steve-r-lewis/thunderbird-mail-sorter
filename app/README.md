@@ -1,4 +1,12 @@
-# Auto Hierarchical Sorter v3.6.15
+# Auto Hierarchical Sorter v3.6.16
+
+## Release Notes (v3.6.16)
+
+- **Dry-Run is now a toggle in the folder right-click menu.** *Dry-Run (Preview Only, Changes Nothing)* is the first item of the menu and is always shown, even when the destructive actions are hidden. A tick means it is on. Its state is saved, and Auto-Sort, Unsort, Prune, Merge and the automatic sorts all follow it. While it is on, the actions are marked `[DRY RUN PREVIEW]`. The Dry-Run checkbox has been removed from Settings.
+- **Unsort, Prune and Merge Dry-Runs now appear in the Preview panel and can be applied.** Each one opens the Preview tab with the emails that would move (from → to, with sample subjects) and the folders that would be removed once empty. **Apply This Unsort/Prune/Merge Now** then does it for real, whatever the toggle says. A merge preview also shows the alias it would learn.
+- **Fixed: a Dry-Run Unsort reported "would prune 0 empty folders".** The preview now counts the folders the unsort would empty.
+- **Fixed: a Dry-Run Merge did not count mail in nested sub-folders.**
+- **The Preview tab refreshes by itself** when a new Dry-Run, run report or log entry is saved, so a tab that was already open no longer shows old results.
 
 ## Release Notes (v3.6.15)
 
