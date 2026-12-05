@@ -1,4 +1,12 @@
-# Auto Hierarchical Sorter v3.6.17
+# Auto Hierarchical Sorter v3.6.18
+
+## Release Notes (v3.6.18)
+
+Clearer reporting when a big sort pauses for a Thunderbird restart. Nothing went wrong in the run that prompted this: it had made 400 new folders in one session, counting earlier test runs, so it paused as designed. The wording made that look like an error.
+
+- **The two activity-log lines no longer contradict each other.** When the sort pauses for a restart, the run's own line now says the remaining emails "will be sorted after Thunderbird is restarted" instead of "run the sort again to continue".
+- **"Sorted 4859 messages into 318 folders (323 new)" is explained.** It now reads "into 318 folders; created 323 new folders, 5 of them parent folders that only hold sub-folders". The Run Report shows "Folders Created (5 parent-only)".
+- **A paused sort is clear in the Run Report.** The status reads "Paused: restart needed" instead of "Completed", and a yellow banner at the top says to restart Thunderbird, how many emails are left, and whether Startup Catch-Up will carry on by itself. A sequence stopped by problems and a run with mail left over (automatic continuing off) get a banner too.
 
 ## Release Notes (v3.6.17)
 

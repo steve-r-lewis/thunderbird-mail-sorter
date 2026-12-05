@@ -1,5 +1,5 @@
 /**
- * @fileoverview Background service script for Auto Hierarchical Sorter (v3.6.17).
+ * @fileoverview Background service script for Auto Hierarchical Sorter (v3.6.18).
  *
  * ============================================================================
  * ARCHITECTURE & STORAGE SCHEMA OVERVIEW (FOR HUMAN & MACHINE DEVELOPERS)
@@ -3157,7 +3157,12 @@ async function finishSortSequence(report, rootFolder, loop, state) {
   const moved = loop.moved + report.counts.moved;
   const created = loop.foldersCreated + report.counts.foldersCreated;
   const left = report.counts.deferredByFolderLimit;
-  report.sequence = { runs, moved, foldersCreated: created, left, state, sessionFolders: sessionFoldersCreated };
+  report.sequence = {
+    runs, moved, foldersCreated: created, left, state,
+    sessionFolders: sessionFoldersCreated,
+    sessionLimit: MAX_NEW_FOLDERS_CEILING,
+    startupCatchUp: Boolean(RUNTIME.startupCatchUpSort)
+  };
   await saveRunReport(report);
   const totals = `Sorted ${moved} emails in ${runs} run${runs === 1 ? "" : "s"} (${created} new folders)`;
   if (state === "done") {
@@ -3874,6 +3879,7 @@ async function runHierarchicalSort(targetRootFolder, options = {}) {
     const batches = buildFolderBatches(selectedGroups.filter((g) => g.dests.some((d) => planned.has(d))), FOLDER_BATCH_SIZE);
     const totalMoves = report.counts.plannedMoves;
     const usedTargets = new Set();
+    const createdNodePaths = []; // planned paths of the folders this run created
     let doneMoves = 0;
     let stoppedAtBatch = -1;
     let removedEmpty = 0;
@@ -3902,6 +3908,7 @@ async function runHierarchicalSort(targetRootFolder, options = {}) {
         const created = await tryGetOrCreateChildFolder(node.parent.folder, node.name, false, createdPathsSet);
         if (created) {
           node.folder = created;
+          createdNodePaths.push(node.path);
           report.counts.foldersCreated++;
           sessionFoldersCreated++;
         } else {
@@ -4040,18 +4047,29 @@ async function runHierarchicalSort(targetRootFolder, options = {}) {
       report.counts.continuingAutomatically = true;
     }
     if (!sequenceState || sequenceState === "continuing") await saveRunReport(report);
+    // New folders that received no mail are parents that only hold sub-folders; without
+    // saying so, "into 318 folders (323 new)" reads as impossible.
+    const parentOnly = createdNodePaths.filter((p) => !usedTargets.has(p)).length;
+    report.counts.parentOnlyFolders = parentOnly;
+    const nextStep = {
+      "continuing": "continuing automatically",
+      "paused-session": "they will be sorted after Thunderbird is restarted"
+    }[sequenceState] || "run the sort again to continue";
     await appendActivityLog(
       "Auto-Sort",
       targetRootFolder.path,
-      `Sorted ${report.counts.moved} messages into ${usedTargets.size} folders (${report.counts.foldersCreated} new)` +
+      `Sorted ${report.counts.moved} messages into ${usedTargets.size} folders` +
+      (report.counts.foldersCreated > 0
+        ? `; created ${report.counts.foldersCreated} new folders` +
+          (parentOnly > 0 ? `, ${parentOnly} of them parent folders that only hold sub-folders` : "")
+        : "") +
       (report.counts.moveFailed > 0 ? ` (${report.counts.moveFailed} failed)` : "") +
       createFailureNote +
       (report.counts.fallbackMessages > 0 ? ` (${report.counts.fallbackMessages} sent to a parent folder instead)` : "") +
       (report.counts.leftInPlace > 0 ? ` (${report.counts.leftInPlace} left in place because their folder could not be created)` : "") +
       (report.counts.deferredByCap > 0 ? ` (${report.counts.deferredByCap} deferred by Max Messages Per Run cap)` : "") +
       (report.counts.deferredByFolderLimit > 0
-        ? ` (${report.counts.deferredByFolderLimit} emails in ${report.counts.deferredBrands} top-level folders left for the next run by Max New Folders Per Run; ` +
-          (sequenceState === "continuing" ? "continuing automatically)" : "run the sort again to continue)")
+        ? ` (${report.counts.deferredByFolderLimit} emails in ${report.counts.deferredBrands} top-level folders left for the next run by Max New Folders Per Run; ${nextStep})`
         : "") +
       ` (${report.counts.guardSkipped} skipped by guards)`
     );
