@@ -1,4 +1,12 @@
-# Auto Hierarchical Sorter v3.6.10
+# Auto Hierarchical Sorter v3.6.11
+
+## Release Notes (v3.6.11)
+
+From a live run where Thunderbird stopped creating folders after 503 ("An unexpected error occurred"), so nothing was moved:
+
+* **New setting "Max New Folders Per Run" (default 250, 0 = unlimited):** a live sort plans the whole Inbox, then sorts whole top-level folders (each with all its sub-folders) until it reaches this many new folders. The rest wait in the Inbox for the next run; run the sort again to carry on. Folders that already exist don't count. A Dry-Run still shows the whole plan and says how many runs it will take.
+* **Finished work is kept if Thunderbird fails anyway:** folders are created and emails moved in batches of about 50 new folders. If Thunderbird stops creating folders part-way, earlier batches stay sorted and can be undone; only the unfinished batch's empty folders are removed.
+* **Clearer message:** for example "Thunderbird stopped creating folders after 503 new folders. 4,210 emails were sorted into 260 folders and can be undone; 6,900 emails were left in Inbox for the next run. Restart Thunderbird and run the sort again to continue."
 
 ## Release Notes (v3.6.10)
 

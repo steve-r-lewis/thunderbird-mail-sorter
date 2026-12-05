@@ -20,6 +20,7 @@ const DEFAULT_SETTINGS = {
   yearSplitThreshold: 0,
   moveBatchSize: 250,
   maxMessagesPerRun: 0,
+  maxNewFoldersPerRun: 250,
   skipUnread: false,
   skipStarred: true,
   minAgeDays: 0,
@@ -127,6 +128,7 @@ async function populateForm(settings) {
   document.getElementById("yearSplitThreshold").value = settings.yearSplitThreshold || 0;
   document.getElementById("moveBatchSize").value = settings.moveBatchSize || 250;
   document.getElementById("maxMessagesPerRun").value = settings.maxMessagesPerRun || 0;
+  document.getElementById("maxNewFoldersPerRun").value = settings.maxNewFoldersPerRun ?? 250;
 
   document.getElementById("skipUnread").checked = Boolean(settings.skipUnread);
   document.getElementById("skipStarred").checked = Boolean(settings.skipStarred);
@@ -173,6 +175,10 @@ function readForm() {
     yearSplitThreshold: Math.max(0, parseInt(document.getElementById("yearSplitThreshold").value, 10) || 0),
     moveBatchSize: Math.max(25, parseInt(document.getElementById("moveBatchSize").value, 10) || 250),
     maxMessagesPerRun: Math.max(0, parseInt(document.getElementById("maxMessagesPerRun").value, 10) || 0),
+    maxNewFoldersPerRun: (() => {
+      const v = parseInt(document.getElementById("maxNewFoldersPerRun").value, 10);
+      return Number.isNaN(v) ? 250 : Math.max(0, v);
+    })(),
     skipUnread: document.getElementById("skipUnread").checked,
     skipStarred: document.getElementById("skipStarred").checked,
     minAgeDays: Math.max(0, parseInt(document.getElementById("minAgeDays").value, 10) || 0),
