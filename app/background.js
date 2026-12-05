@@ -1,5 +1,5 @@
 /**
- * @fileoverview Background service script for Auto Hierarchical Sorter (v3.6.11).
+ * @fileoverview Background service script for Auto Hierarchical Sorter (v3.6.12).
  *
  * ============================================================================
  * ARCHITECTURE & STORAGE SCHEMA OVERVIEW (FOR HUMAN & MACHINE DEVELOPERS)
@@ -1007,6 +1007,53 @@ browser.menus.onClicked.addListener(async (info) => {
 // ============================================================================
 
 /**
+ * Deletes `folder` only when Thunderbird confirms, in every way it can, that nothing is
+ * inside it. Thunderbird's folder delete removes the folder's whole sub-tree and its mail
+ * file, so a folder that merely *looks* empty (an out-of-date index, a sub-folder deep
+ * down) must never be deleted. All of these must hold, on a fresh lookup of the folder:
+ *   - it is not the Inbox or a protected folder;
+ *   - it has no sub-folders at any depth;
+ *   - the message list is empty;
+ *   - Thunderbird's own folder count (`getFolderInfo().totalMessageCount`) is 0.
+ * Any error while checking counts as "not empty".
+ *
+ * @param {string} accountId
+ * @param {Object} folder
+ * @returns {Promise<{ removed: boolean, reason: string }>}
+ */
+async function removeFolderIfReallyEmpty(accountId, folder) {
+  if (!folder || folder.type === "inbox" || isProtectedSpecialFolder(folder)) {
+    return { removed: false, reason: "protected" };
+  }
+  let live;
+  try {
+    live = await findFolderByPath(accountId, folder.path);
+  } catch (_) {
+    live = null;
+  }
+  if (!live) return { removed: false, reason: "not found" };
+  if (live.type === "inbox" || isProtectedSpecialFolder(live)) return { removed: false, reason: "protected" };
+  const ref = live.id || live;
+  try {
+    const subs = await browser.folders.getSubFolders(ref, true);
+    if (subs && subs.length > 0) return { removed: false, reason: "has sub-folders" };
+    const msgs = await getAllMessagesInFolder(live);
+    if (msgs.length > 0) return { removed: false, reason: `${msgs.length} message(s) inside` };
+    if (browser.folders.getFolderInfo) {
+      const info = await browser.folders.getFolderInfo(ref);
+      if (!info || info.totalMessageCount !== 0) {
+        return { removed: false, reason: `Thunderbird counts ${info ? info.totalMessageCount : "unknown"} message(s) inside` };
+      }
+    }
+  } catch (checkErr) {
+    console.warn(`[AutoSorter][DEBUG] Could not confirm ${folder.path} is empty; keeping it`, checkErr);
+    return { removed: false, reason: "could not confirm it is empty" };
+  }
+  await browser.folders.delete(ref);
+  return { removed: true, reason: "" };
+}
+
+/**
  * Resolves a folder object by exact `path` within a given account.
  * @param {string} accountId
  * @param {string} targetPath
@@ -1100,11 +1147,7 @@ async function executeUndoLastSort() {
       const folderObj = await findFolderByPath(journal.accountId, p);
       if (!folderObj || isProtectedSpecialFolder(folderObj) || folderObj.type === "inbox") continue;
       try {
-        const remMsgs = await getAllMessagesInFolder(folderObj);
-        const remSubs = await browser.folders.getSubFolders(folderObj, false);
-        if (remMsgs.length === 0 && remSubs.length === 0) {
-          await browser.folders.delete(folderObj);
-        }
+        await removeFolderIfReallyEmpty(journal.accountId, folderObj);
       } catch (err) {
         await reportIssue("Warning", folderObj.path, "Could not delete folder during undo", err);
       }
@@ -1285,7 +1328,7 @@ async function unsortSubtreeToInbox(targetFolder) {
     return;
   }
   const allSafeFolders = await collectSafeSubtree(targetFolder);
-  await executeUnsortToInbox(allSafeFolders, inboxFolder);
+  await executeUnsortToInbox(allSafeFolders, inboxFolder, targetFolder);
 }
 
 /**
@@ -1295,7 +1338,7 @@ async function unsortSubtreeToInbox(targetFolder) {
  * @param {Object} inboxFolder
  * @returns {Promise<void>}
  */
-async function executeUnsortToInbox(candidateFolders, inboxFolder) {
+async function executeUnsortToInbox(candidateFolders, inboxFolder, scopeRootFolder = null) {
   setStatusBadge(true, "Unsorting to Inbox...");
   try {
     const deepestFirst = candidateFolders
@@ -1321,7 +1364,8 @@ async function executeUnsortToInbox(candidateFolders, inboxFolder) {
     }
 
     // Re-query the live account folder tree and prune empty branches strictly leaf-to-root.
-    const pruneResult = await pruneEmptyBranches(inboxFolder.accountId, null, {
+    // Only inside what was unsorted: empty folders elsewhere in the account are left alone.
+    const pruneResult = await pruneEmptyBranches(inboxFolder.accountId, scopeRootFolder, {
       dryRun: RUNTIME.dryRunMode
     });
     deletedFolders = pruneResult.deletedCount;
@@ -1378,10 +1422,24 @@ async function collectPrunableFoldersLeafFirst(accountId, scopeRootFolder = null
   });
 }
 
+/** Flattens a `getSubFolders(folder, true)` result into a list of every folder at every depth. */
+function flattenFolderTree(list) {
+  const out = [];
+  const walk = (items) => {
+    for (const f of items || []) {
+      out.push(f);
+      if (f.subFolders && f.subFolders.length > 0) walk(f.subFolders);
+    }
+  };
+  walk(list);
+  return out;
+}
+
 /**
  * Reusable leaf-to-root empty branch pruner.
  * Walks from the deepest tip of every branch inward toward the root, deleting each
- * folder only when it contains 0 messages and 0 remaining child subfolders.
+ * folder only when `removeFolderIfReallyEmpty` confirms it holds no messages and no
+ * sub-folders at any depth.
  * In `dryRun` mode, simulates branch collapse bottom-up without deleting anything.
  *
  * @param {string} accountId
@@ -1396,7 +1454,7 @@ async function pruneEmptyBranches(accountId, scopeRootFolder = null, options = {
 
   // Up to 6 passes ensure deep chains (e.g. Root -> A -> B -> C -> D) collapse completely
   // from leaf D inward to A even when Thunderbird caches intermediate child counts.
-  for (let pass = 0; pass < 6; pass++) {
+  for (let pass = 0; pass < 12; pass++) {
     let passDeleted = 0;
     const candidates = await collectPrunableFoldersLeafFirst(accountId, scopeRootFolder);
     if (candidates.length === 0) break;
@@ -1405,27 +1463,16 @@ async function pruneEmptyBranches(accountId, scopeRootFolder = null, options = {
       if (virtualDeleted.has(folder.path)) continue;
 
       try {
-        const folderRef = folder.id || folder;
-        const remainingMsgs = await getAllMessagesInFolder(folderRef);
-        if (remainingMsgs.length > 0) continue;
-
-        const directSubs = await browser.folders.getSubFolders(folderRef, false);
-        const activeSubs = directSubs.filter((sub) => !virtualDeleted.has(sub.path));
-        if (activeSubs.length > 0) continue;
-
-        if (!isDryRun) {
-          // Re-fetch live account tree so folder.id and folder object are fresh
-          const liveFolder = await findFolderByPath(accountId, folder.path) || folder;
-          const liveRef = liveFolder.id || liveFolder;
-          try {
-            await browser.folders.delete(liveRef);
-          } catch (idErr) {
-            if (liveFolder.id) {
-              await browser.folders.delete(liveFolder);
-            } else {
-              throw idErr;
-            }
-          }
+        if (isDryRun) {
+          // Simulate the collapse: a folder counts as empty once everything below it would go.
+          const folderRef = folder.id || folder;
+          const remainingMsgs = await getAllMessagesInFolder(folderRef);
+          if (remainingMsgs.length > 0) continue;
+          const allSubs = flattenFolderTree(await browser.folders.getSubFolders(folderRef, true));
+          if (allSubs.some((sub) => !virtualDeleted.has(sub.path))) continue;
+        } else {
+          const result = await removeFolderIfReallyEmpty(accountId, folder);
+          if (!result.removed) continue;
         }
         virtualDeleted.add(folder.path);
         prunedPaths.push(folder.path);
@@ -1517,6 +1564,13 @@ async function recordLearnedAlias(sourceName, targetName) {
  */
 async function mergeFolderIntoTarget(sourceFolder, destParentFolder) {
   if (isProtectedSpecialFolder(sourceFolder) || sourceFolder.type === "inbox") return;
+  // Merging a folder into itself or one of its own sub-folders never finishes: each level
+  // re-creates the source's sub-folders under the destination, nesting ever deeper.
+  if (sourceFolder.accountId === destParentFolder.accountId &&
+      (destParentFolder.path === sourceFolder.path || destParentFolder.path.startsWith(sourceFolder.path + "/"))) {
+    await reportIssue("Warning", destParentFolder.path, `Cannot merge "${sourceFolder.name}" into itself or one of its own sub-folders`);
+    return;
+  }
 
   setStatusBadge(true, `Merging ${sourceFolder.name}...`);
   try {
@@ -1553,11 +1607,7 @@ async function mergeFolderIntoTarget(sourceFolder, destParentFolder) {
         await mergeChildren(child, dstChild);
 
         try {
-          const remMsgs = await getAllMessagesInFolder(child);
-          const remSubs = await browser.folders.getSubFolders(child, false);
-          if (remMsgs.length === 0 && remSubs.length === 0) {
-            await browser.folders.delete(child);
-          }
+          await removeFolderIfReallyEmpty(child.accountId || sourceFolder.accountId, child);
         } catch (err) {
           await reportIssue("Warning", child.path, "Could not delete merged subfolder", err);
         }
@@ -1568,10 +1618,9 @@ async function mergeFolderIntoTarget(sourceFolder, destParentFolder) {
 
     if (!RUNTIME.dryRunMode) {
       try {
-        const finalMsgs = await getAllMessagesInFolder(sourceFolder);
-        const finalSubs = await browser.folders.getSubFolders(sourceFolder, false);
-        if (finalMsgs.length === 0 && finalSubs.length === 0) {
-          await browser.folders.delete(sourceFolder);
+        const res = await removeFolderIfReallyEmpty(sourceFolder.accountId, sourceFolder);
+        if (!res.removed && res.reason !== "not found") {
+          await reportIssue("Warning", sourceFolder.path, `Source folder kept after merge: ${res.reason}`);
         }
       } catch (err) {
         await reportIssue("Warning", sourceFolder.path, "Could not delete source folder after merge", err);
@@ -3399,10 +3448,8 @@ async function runHierarchicalSort(targetRootFolder, options = {}) {
         for (const node of batchCreate.slice().reverse()) {
           if (!node.folder || !createdPathsSet.has(node.path)) continue;
           try {
-            const subs = await browser.folders.getSubFolders(node.folder, false);
-            const msgs = await getAllMessagesInFolder(node.folder);
-            if (subs.length === 0 && msgs.length === 0) {
-              await browser.folders.delete(node.folder);
+            const res = await removeFolderIfReallyEmpty(targetRootFolder.accountId, node.folder);
+            if (res.removed) {
               createdPathsSet.delete(node.path);
               node.folder = null;
               report.counts.foldersCreated--;
