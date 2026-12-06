@@ -101,7 +101,7 @@
         <span style="color: var(--muted); font-size: 13px;">Canonical email organisation, startup catch-up, error reporting &amp; filter synthesis</span>
       </div>
       <div>
-        <span class="badge">v3.6.20</span>
+        <span class="badge">v3.6.21</span>
         <button id="openDashboardBtn" style="margin-left:8px;">Preview &amp; Filter Exporter</button>
         <button id="openSettingsBtn" style="margin-left:6px;">Open Settings</button>
       </div>
@@ -149,6 +149,17 @@
         <li><strong>Max New Folders Per Run (default 250, at most 400):</strong> Thunderbird can stop creating folders after a few hundred in one session. A live sort therefore takes whole top-level folders (each with all its sub-folders) until it reaches this many new folders, and leaves the rest in the Inbox for the next run. Folders that already exist don't count. A Dry-Run shows the whole plan and how many runs it will take.</li>
         <li><strong>Continue Automatically Until Done (on by default):</strong> the next run starts by itself until everything is sorted. One Thunderbird session makes at most 400 new folders in all; after that the sort pauses and the activity log says to restart Thunderbird. With <em>Startup Catch-Up</em> on, the sort then carries on by itself after the restart. A run with problems stops the sequence. <em>Undo Last Sort</em> reverts every run of the sequence at once.</li>
         <li><strong>Batches:</strong> Folders are created and emails moved about 50 new folders at a time. If Thunderbird stops creating folders part-way, the batches already done stay sorted and can be undone; only the unfinished batch's empty folders are removed. Restart Thunderbird and run the sort again to continue.</li>
+      </ul>
+    </section>
+
+    <section class="card">
+      <h2>6. Unsort, Prune Empty Folders &amp; Automatic Folder Repair</h2>
+      <ul>
+        <li><strong>Unsort All Subfolders</strong> moves every email in the folder's sub-folders back to the Inbox. It <strong>never deletes a folder</strong>: the emptied folders stay where they are. Afterwards it checks every folder again, and the Run Report lists any that still hold mail and why.</li>
+        <li><strong>Prune Empty Folders</strong> is the only action that removes empty folders. Run it after an unsort (Preview first if you like). The Run Report and activity log list every folder it removed.</li>
+        <li><strong>Automatic Repair Folder:</strong> Thunderbird keeps an index (<code>.msf</code> file) for each folder. When an index is out of date, which often happens to folders deep in a tree that are rarely opened, Thunderbird lists no emails in it although its mail file still holds them. The add-on then rebuilds that folder's index for you, exactly as <em>Properties → Repair Folder</em> does, and reads it again. This happens during Auto-Sort, Unsort and Preview. Repair only rebuilds the index; it never changes the mail itself.</li>
+        <li><strong>Before Prune removes a folder</strong> whose mail file is not empty, the add-on repairs its index and looks again. If that finds emails, the folder is kept and listed under "Looked empty, kept". (After mail is moved out, the mail file keeps the old copies until Thunderbird compacts it, so a repair is needed to tell them apart.)</li>
+        <li>Automatic repair works on POP3 and Local Folders accounts. When Thunderbird installs or updates the add-on it asks for permission to "access Thunderbird and your computer" fully: that is for this repair, which Thunderbird's normal add-on API cannot do.</li>
       </ul>
     </section>
   </div>

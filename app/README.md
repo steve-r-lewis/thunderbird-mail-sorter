@@ -1,4 +1,17 @@
-# Auto Hierarchical Sorter v3.6.20
+# Auto Hierarchical Sorter v3.6.21
+
+## Release Notes (v3.6.21)
+
+- **Unsort never deletes folders.** "Unsort All Subfolders → Move Mail to Inbox" only moves mail. The folders it empties stay until you run **Prune Empty Folders**, which is now the only action that removes empty folders. The Preview shows how many folders would be left empty instead of a list of folders to remove.
+- **Fixed: Unsort could delete deep folders that still held mail.** When Thunderbird's index (`.msf`) for a rarely opened folder deep in a tree is out of date, Thunderbird lists no emails in it, although its mail file still holds them. Unsort then moved nothing from it and its clean-up deleted the "empty" folder with the mail in it. Unsort no longer deletes, and both Unsort and Prune now check for this (below).
+- **Automatic Repair Folder.** When Thunderbird cannot read a folder, or lists no emails while the folder's mail file holds data, the add-on rebuilds that folder's index, as Properties > Repair Folder does, and reads it again. This happens during Auto-Sort, Unsort and their Previews. Repair rebuilds only the index and never changes the mail. Thunderbird's add-on API has no Repair Folder, so 3.6.21 includes a small Experiment API (`folder-repair-api.js`). Because of it, Thunderbird asks when you install the update for permission to "have full, unrestricted access to Thunderbird and your computer". Only POP3 and Local Folders accounts are repaired.
+- **Prune checks the mail file before removing a folder.** If the folder's mail file is not empty, Prune rebuilds the folder's index and looks again. A folder where that finds emails, or that cannot be checked, is kept and listed in the Run Report under "Looked empty, kept". After mail is moved out of a folder, its mail file keeps the old copies until Thunderbird compacts it, so most emptied folders get this check; it takes a moment per folder.
+- **One unreadable folder no longer stops an Unsort or a Sort.** Each folder is read on its own. A folder that still cannot be read after the repair is listed in the Run Report (with Thunderbird's error and how to repair it by hand) and the rest carry on. Before, an Unsort stopped at that folder with "Unsort to Inbox failed", and a Sort could stop too.
+- **Unsort checks its work.** After moving, a live Unsort reads every folder it touched again. The Run Report lists any folder still holding mail, how many emails are left and why (could not be read, move refused, index out of date).
+- **Run Reports for Unsort and Prune.** The Last Run Report card now covers Unsort (folders checked, moved, now empty, repaired, mail left behind) and Prune (folders removed with every path, folders kept and why). The Prune activity-log entry lists every folder it removed.
+- **Build:** the XPI now also needs `folder-repair-schema.json`:
+  `cd app && zip -X -q ../xpi_code_package/auto-hierarchical-sorter-vX.Y.Z.xpi manifest.json folder-repair-schema.json *.js *.html`
+- To upgrade, install the new XPI over the old one. Do not uninstall first: uninstalling deletes your settings, aliases and undo history.
 
 ## Release Notes (v3.6.20)
 
