@@ -1,5 +1,5 @@
 /**
- * @fileoverview Background service script for Auto Hierarchical Sorter (v3.6.18).
+ * @fileoverview Background service script for Auto Hierarchical Sorter (v3.6.19).
  *
  * ============================================================================
  * ARCHITECTURE & STORAGE SCHEMA OVERVIEW (FOR HUMAN & MACHINE DEVELOPERS)
@@ -72,6 +72,37 @@
  * Per Run"). Thunderbird stopped creating folders after 503 in one session; 400 leaves headroom.
  */
 const MAX_NEW_FOLDERS_CEILING = 400;
+
+/**
+ * New folders created so far in this Thunderbird session. Saved as `sessionFolderCount`
+ * so that updating or reloading the add-on (which restarts this script but not
+ * Thunderbird) does not hand out a fresh allowance; only a real Thunderbird start
+ * (`runtime.onStartup`) or the user's "reset" button sets it back to 0.
+ */
+let sessionFoldersCreated = 0;
+let thunderbirdStartSeen = false;
+
+/** Loads the saved count (unless Thunderbird has just started, which resets it). */
+async function loadSessionFolderCount() {
+  if (thunderbirdStartSeen) return;
+  const data = await browser.storage.local.get({ sessionFolderCount: 0 });
+  const saved = Number(data.sessionFolderCount) || 0;
+  if (!thunderbirdStartSeen) sessionFoldersCreated = Math.max(sessionFoldersCreated, saved);
+}
+
+async function saveSessionFolderCount() {
+  try {
+    await browser.storage.local.set({ sessionFolderCount: sessionFoldersCreated });
+  } catch (_) {
+    // the in-memory count still applies for this run
+  }
+}
+
+async function resetSessionFolderCount() {
+  sessionFoldersCreated = 0;
+  await saveSessionFolderCount();
+}
+
 
 /** @type {Object} Default user settings persisted in `browser.storage.local`. */
 const DEFAULT_SETTINGS = {
@@ -795,6 +826,7 @@ async function applyOneTimeAliases() {
  * @returns {Promise<void>}
  */
 async function initExtension() {
+  await loadSessionFolderCount();
   await applyOneTimeAliases();
   const stored = await browser.storage.local.get(DEFAULT_SETTINGS);
   RUNTIME = buildRuntimeConfig(stored);
@@ -932,7 +964,10 @@ browser.runtime.onInstalled.addListener(() => {
   initExtension();
 });
 
-browser.runtime.onStartup.addListener(() => {
+browser.runtime.onStartup.addListener(async () => {
+  // Thunderbird itself has just started: it can create folders again.
+  thunderbirdStartSeen = true;
+  await resetSessionFolderCount();
   initExtension();
 });
 
@@ -957,6 +992,12 @@ browser.runtime.onMessage.addListener(async (msg) => {
       lastIssue: data.lastIssue || null,
       undoCount: data.lastUndoJournal?.moves?.length || 0
     };
+  }
+  if (msg.type === "RESET_SESSION_FOLDER_COUNT") {
+    // For when Thunderbird was restarted but the add-on could not tell (a temporary add-on).
+    await resetSessionFolderCount();
+    await appendActivityLog("Auto-Sort", "Session", "New-folder count reset to 0 (Thunderbird restarted).");
+    return { ok: true };
   }
   if (msg.type === "CLEAR_LAST_ISSUE") {
     await browser.storage.local.set({ lastIssue: null });
@@ -3115,8 +3156,15 @@ function selectWordTopics(messages, contextTokens, folderTotal) {
 // Main Hierarchical Sort Pipeline
 // ============================================================================
 
-/** New folders created so far in this Thunderbird session (the background page lives as long). */
-let sessionFoldersCreated = 0;
+/** Waits between the test-folder attempts before a live run (3 tries over 30 seconds). */
+const PROBE_RETRY_DELAYS_MS = [10000, 20000];
+
+/** What to do when Thunderbird will not create even the test folder. */
+const PROBE_FAILURE_ADVICE =
+  "Nothing was created or moved. Likely causes: Thunderbird has made many folders since it started " +
+  "(updating or reloading the add-on does not restart Thunderbird: quit it with File > Exit and check " +
+  "Task Manager that thunderbird.exe has gone), or the folder's files need repair (right-click the folder, " +
+  "Properties > Repair Folder). The add-on console (Debugging tab > Inspect) shows Thunderbird's own error.";
 
 /** Sorts running right now; an automatic follow-on run waits for them. */
 let activeSortCount = 0;
@@ -3840,23 +3888,50 @@ async function runHierarchicalSort(targetRootFolder, options = {}) {
     if (toCreate.length > 0) {
       currentStage = `Pre-flight: test folder under ${targetRootFolder.path}`;
       setStatusBadge(true, "Checking Thunderbird can create folders...");
-      const probeName = `AutoSorter-Check-${Date.now()}`;
+      // Thunderbird can be busy for a while after it starts (downloading POP3 mail,
+      // compacting), which is when Startup Catch-Up runs: try a few times before giving up.
       let probe = null;
-      try {
-        probe = await browser.folders.create(targetRootFolder.id || targetRootFolder, probeName);
-      } catch (probeErr) {
-        const detail = probeErr && probeErr.message ? probeErr.message : String(probeErr);
-        report.checks.push({ name: "Folder-creation test", ok: false, detail: `Thunderbird refused to create a test folder under ${targetRootFolder.path}: ${detail}` });
+      const probeErrors = [];
+      for (let attempt = 0; attempt < PROBE_RETRY_DELAYS_MS.length + 1 && !probe; attempt++) {
+        if (attempt > 0) {
+          const waitMs = PROBE_RETRY_DELAYS_MS[attempt - 1];
+          setStatusBadge(true, `Thunderbird refused a test folder; trying again in ${Math.round(waitMs / 1000)}s...`);
+          await new Promise((resolve) => setTimeout(resolve, waitMs));
+        }
+        try {
+          probe = await browser.folders.create(targetRootFolder.id || targetRootFolder, `AutoSorter-Check-${Date.now()}`);
+        } catch (probeErr) {
+          probeErrors.push(probeErr);
+          console.error(`[AutoSorter][DEBUG] Test folder attempt ${attempt + 1} under ${targetRootFolder.path} failed:`, probeErr);
+        }
+      }
+      if (!probe) {
+        const lastErr = probeErrors[probeErrors.length - 1];
+        const detail = lastErr && lastErr.message ? lastErr.message : String(lastErr);
+        let childCount = null;
+        try {
+          childCount = (await browser.folders.getSubFolders(targetRootFolder.id || targetRootFolder, false)).length;
+        } catch (_) {
+          // only for the report
+        }
+        report.checks.push({
+          name: "Folder-creation test",
+          ok: false,
+          detail: `Thunderbird refused to create a test folder under ${targetRootFolder.path} ` +
+            `${probeErrors.length} times over ${Math.round(PROBE_RETRY_DELAYS_MS.reduce((a, b) => a + b, 0) / 1000)} seconds: ${detail}` +
+            (childCount !== null ? ` (${targetRootFolder.path} has ${childCount} sub-folders now)` : "")
+        });
         report.status = "aborted";
         report.stage = currentStage;
-        report.error = detail;
+        report.error = `${detail}. ${PROBE_FAILURE_ADVICE}`;
+        report.probeFailed = true;
         endPhase("check");
         await saveRunReport(report);
         await reportIssue(
           "Error",
           targetRootFolder.path,
-          "Sort stopped before moving anything: Thunderbird refused to create a test folder. Restart Thunderbird and check the Error Console (Ctrl+Shift+J) for the reason",
-          probeErr
+          `Sort stopped before moving anything: Thunderbird refused to create a test folder (${probeErrors.length} tries). ${PROBE_FAILURE_ADVICE}`,
+          lastErr
         );
         return;
       }
@@ -3916,6 +3991,7 @@ async function runHierarchicalSort(targetRootFolder, options = {}) {
         }
       }
       report.durationsMs.create = (report.durationsMs.create || 0) + (Date.now() - phaseStart);
+      await saveSessionFolderCount();
 
       if (folderCreateGuard.disabled) {
         // Creation has broken down: remove this batch's empty folders, keep earlier batches.
@@ -4104,6 +4180,7 @@ async function runHierarchicalSort(targetRootFolder, options = {}) {
     throw wrapped;
   } finally {
     activeSortCount--;
+    await saveSessionFolderCount();
     setStatusBadge(false);
   }
 }
