@@ -1,5 +1,5 @@
 /**
- * @fileoverview Background service script for Auto Hierarchical Sorter (v3.6.20).
+ * @fileoverview Background service script for Auto Hierarchical Sorter (v3.6.21).
  *
  * ============================================================================
  * ARCHITECTURE & STORAGE SCHEMA OVERVIEW (FOR HUMAN & MACHINE DEVELOPERS)
@@ -911,7 +911,7 @@ async function executeRebuildContextMenus() {
   createActionMenu("auto-sort-tree", "Auto-Sort Folder Tree (Domain → Sender → Subject)");
 
   if (RUNTIME.showDestructiveMenus) {
-    createActionMenu("unsort-to-inbox", "Unsort All Subfolders → Move Mail to Inbox & Delete Empty Folders");
+    createActionMenu("unsort-to-inbox", "Unsort All Subfolders → Move Mail to Inbox");
     createActionMenu("prune-empty-folders", "Prune Empty Folders (Leaf-to-Root)");
 
     browser.menus.create({
@@ -1216,14 +1216,18 @@ async function applyStagedDryRunPlan() {
  *   - it is not the Inbox or a protected folder;
  *   - it has no sub-folders at any depth;
  *   - the message list is empty;
- *   - Thunderbird's own folder count (`getFolderInfo().totalMessageCount`) is 0.
+ *   - Thunderbird's own folder count (`getFolderInfo().totalMessageCount`) is 0;
+ *   - if its mail file still holds data, a rebuilt index still shows no emails
+ *     (`checkForHiddenMail`, needs the `folderRepair` Experiment API).
  * Any error while checking counts as "not empty".
  *
  * @param {string} accountId
  * @param {Object} folder
- * @returns {Promise<{ removed: boolean, reason: string }>}
+ * @param {{ repairedPaths?: Set<string> }} [options] Folders already repaired in this run.
+ * @returns {Promise<{ removed: boolean, reason: string, hiddenMail?: number, notable?: boolean }>}
+ *   `notable`: kept for a reason worth reporting (hidden mail, could not check).
  */
-async function removeFolderIfReallyEmpty(accountId, folder) {
+async function removeFolderIfReallyEmpty(accountId, folder, options = {}) {
   if (!folder || folder.type === "inbox" || isProtectedSpecialFolder(folder)) {
     return { removed: false, reason: "protected" };
   }
@@ -1251,6 +1255,10 @@ async function removeFolderIfReallyEmpty(accountId, folder) {
     console.warn(`[AutoSorter][DEBUG] Could not confirm ${folder.path} is empty; keeping it`, checkErr);
     return { removed: false, reason: "could not confirm it is empty" };
   }
+  // The checks above all read Thunderbird's index, which can be out of date while the
+  // mail file still holds emails: rebuild the index and look again before deleting.
+  const hidden = await checkForHiddenMail(live, options);
+  if (hidden) return { removed: false, reason: hidden.reason, hiddenMail: hidden.hiddenMail, notable: true };
   await browser.folders.delete(ref);
   return { removed: true, reason: "" };
 }
@@ -1545,72 +1553,143 @@ async function unsortSubtreeToInbox(targetFolder, options = {}) {
 }
 
 /**
- * Moves all messages from `candidateFolders` (deepest-first) into `inboxFolder`
- * and deletes each emptied folder once verified empty.
+ * Moves all messages from `candidateFolders` (deepest-first) into `inboxFolder`.
+ * Unsort never deletes a folder: the folders it empties stay until Prune Empty Folders
+ * removes them. A folder Thunderbird cannot read is repaired automatically and read
+ * again; a live unsort then checks every folder it touched and reports any mail left.
+ * The result is saved as `lastRunReport` (`kind: "unsort"`).
  * @param {Object[]} candidateFolders
  * @param {Object} inboxFolder
+ * @param {Object|null} [scopeRootFolder=null]
+ * @param {{ dryRun?: boolean, stage?: Object }} [options]
  * @returns {Promise<void>}
  */
 async function executeUnsortToInbox(candidateFolders, inboxFolder, scopeRootFolder = null, options = {}) {
   const isDryRun = Boolean(options.dryRun);
   setStatusBadge(true, isDryRun ? "Previewing unsort..." : "Unsorting to Inbox...");
+  const report = {
+    kind: "unsort",
+    timestamp: Date.now(),
+    rootPath: scopeRootFolder ? scopeRootFolder.path : inboxFolder.path,
+    inboxPath: inboxFolder.path,
+    mode: isDryRun ? "dry-run" : "live",
+    status: "running",
+    stage: "",
+    error: null,
+    autoRepair: canRepairFolders(),
+    counts: { foldersScanned: 0, foldersWithMail: 0, messagesFound: 0, moved: 0, moveFailed: 0, emptyFolders: 0, leftBehind: 0, repaired: 0 },
+    repairedFolders: [],
+    unreadableFolders: [],
+    leftBehind: []
+  };
   try {
     const deepestFirst = candidateFolders
       .filter((f) => f.path !== inboxFolder.path && f.type !== "inbox" && !isProtectedSpecialFolder(f))
       .sort((a, b) => b.path.length - a.path.length);
+    report.counts.foldersScanned = deepestFirst.length;
 
-    let totalMoved = 0;
-    let totalFailed = 0;
-    let deletedFolders = 0;
     const moveEntries = [];
+    const failedByPath = new Map();
 
-    for (const folder of deepestFirst) {
-      const msgs = await getAllMessagesInFolder(folder);
-      if (msgs.length > 0) {
-        const ids = msgs.map((m) => m.id);
-        if (!isDryRun) {
-          const res = await moveMessagesInChunks(ids, inboxFolder, "Unsorting");
-          totalMoved += res.movedCount;
-          totalFailed += res.failedCount;
-        } else {
-          totalMoved += ids.length;
-          moveEntries.push({
-            fromPath: folder.path,
-            count: ids.length,
-            sampleSubjects: msgs.slice(0, 3).map((m) => m.subject || "(No Subject)")
-          });
-        }
+    for (let i = 0; i < deepestFirst.length; i++) {
+      const folder = deepestFirst[i];
+      report.stage = `Reading ${folder.path}`;
+      if (i % 10 === 0) {
+        setStatusBadge(true, `${isDryRun ? "Previewing unsort" : "Unsorting"}: folder ${i + 1}/${deepestFirst.length}...`);
+      }
+      // One unreadable folder no longer stops the rest of the unsort.
+      const read = await readFolderWithRepair(folder, { mismatchIsStale: true, checkStore: true });
+      if (read.repair) report.repairedFolders.push(read.repair);
+      if (read.unreadable) report.unreadableFolders.push(read.unreadable);
+      const msgs = read.messages;
+      if (msgs.length === 0) continue;
+
+      report.counts.foldersWithMail++;
+      report.counts.messagesFound += msgs.length;
+      const ids = msgs.map((m) => m.id);
+      if (isDryRun) {
+        report.counts.moved += ids.length;
+        moveEntries.push({
+          fromPath: folder.path,
+          count: ids.length,
+          sampleSubjects: msgs.slice(0, 3).map((m) => m.subject || "(No Subject)")
+        });
+      } else {
+        report.stage = `Moving mail from ${folder.path} to the Inbox`;
+        const res = await moveMessagesInChunks(ids, inboxFolder, "Unsorting");
+        report.counts.moved += res.movedCount;
+        report.counts.moveFailed += res.failedCount;
+        if (res.failedCount > 0) failedByPath.set(folder.path, res.failedCount);
       }
     }
+    report.counts.repaired = report.repairedFolders.filter((r) => r.ok).length;
 
-    // Re-query the live account folder tree and prune empty branches strictly leaf-to-root.
-    // Only inside what was unsorted: empty folders elsewhere in the account are left alone.
-    // A Dry-Run moved nothing, so it counts the folders it would have emptied as empty.
-    const pruneResult = await pruneEmptyBranches(inboxFolder.accountId, scopeRootFolder, {
-      dryRun: isDryRun,
-      assumeEmptyPaths: isDryRun ? new Set(deepestFirst.map((f) => f.path)) : null
-    });
-    deletedFolders = pruneResult.deletedCount;
+    if (isDryRun) {
+      // Every folder with mail would be emptied; the ones Thunderbird cannot read would not.
+      const unreadable = new Set(report.unreadableFolders.map((u) => u.path));
+      report.counts.emptyFolders = deepestFirst.filter((f) => !unreadable.has(f.path)).length;
+    } else {
+      // Check every folder again: anything still inside is reported, never deleted.
+      report.stage = "Checking the unsorted folders are empty";
+      setStatusBadge(true, "Checking the unsorted folders...");
+      for (const folder of deepestFirst) {
+        let after = await readFolderOnce(folder);
+        if (!after.error && after.messages.length === 0 && after.held > 0) {
+          // Thunderbird's count can lag just behind a move.
+          await new Promise((resolve) => setTimeout(resolve, 1000));
+          after = await readFolderOnce(folder);
+        }
+        const remaining = Math.max(after.messages.length, after.held);
+        if (remaining === 0 && !after.error) {
+          report.counts.emptyFolders++;
+          continue;
+        }
+        let reason;
+        if (after.error) reason = `Thunderbird could not read it (${after.error})`;
+        else if (failedByPath.has(folder.path)) reason = `${failedByPath.get(folder.path)} email(s) could not be moved`;
+        else if (after.held > after.messages.length) reason = "its index is out of date (Thunderbird counts emails it will not list)";
+        else reason = "emails arrived or could not be moved";
+        report.leftBehind.push({ path: folder.path, count: remaining || null, reason });
+      }
+      report.counts.leftBehind = report.leftBehind.length;
+    }
 
+    const problems = report.unreadableFolders.length > 0 || report.leftBehind.length > 0 || report.counts.moveFailed > 0;
+    report.status = problems ? "completed-with-problems" : "completed";
+    report.stage = "";
+    await saveRunReport(report);
+
+    const c = report.counts;
     await appendActivityLog(
       isDryRun ? "Dry-Run Unsort" : "Unsort",
-      inboxFolder.path,
-      `${isDryRun ? "Would move" : "Moved"} ${totalMoved} messages to Inbox` +
-      (totalFailed > 0 ? ` (${totalFailed} failed)` : "") +
-      `, ${isDryRun ? "would prune" : "pruned"} ${deletedFolders} empty folders`
+      report.rootPath,
+      `${isDryRun ? "Would move" : "Moved"} ${c.moved} messages to Inbox` +
+      (c.moveFailed > 0 ? ` (${c.moveFailed} failed)` : "") +
+      `; ${c.emptyFolders} folder(s) ${isDryRun ? "would be" : "are now"} empty (Unsort never deletes folders: use Prune Empty Folders to remove them)` +
+      (c.repaired > 0 ? `; repaired ${c.repaired} folder index(es) automatically` : "") +
+      (report.unreadableFolders.length > 0 ? `; ${report.unreadableFolders.length} folder(s) could not be read` : "") +
+      (report.leftBehind.length > 0 ? `; mail left in ${report.leftBehind.length} folder(s), see Run Report` : "")
     );
 
     if (isDryRun) {
       await stageDryRunPlan({
         kind: "unsort",
         ...(options.stage || { scope: "account", accountId: inboxFolder.accountId, targetName: inboxFolder.accountId }),
-        rootPath: scopeRootFolder ? scopeRootFolder.path : inboxFolder.path,
+        rootPath: report.rootPath,
         inboxPath: inboxFolder.path,
-        moveCount: totalMoved,
+        moveCount: c.moved,
         moves: moveEntries,
-        prunedPaths: pruneResult.prunedPaths
+        emptyAfterCount: c.emptyFolders,
+        autoRepair: report.autoRepair,
+        repairedFolders: report.repairedFolders,
+        unreadableFolders: report.unreadableFolders
       });
     }
+  } catch (err) {
+    report.status = "failed";
+    report.error = err && err.message ? err.message : String(err);
+    await saveRunReport(report);
+    throw err;
   } finally {
     setStatusBadge(false);
   }
@@ -1680,13 +1759,18 @@ function flattenFolderTree(list) {
  * @param {Object|null} [scopeRootFolder=null] Optional subtree root; null prunes the full account.
  * @param {{ dryRun?: boolean, assumeEmptyPaths?: Set<string>|null }} [options={}]
  *   `assumeEmptyPaths` (Dry-Run only): folders whose mail the previewed action would move out.
- * @returns {Promise<{ deletedCount: number, prunedPaths: string[] }>}
+ * @returns {Promise<{ deletedCount: number, prunedPaths: string[], keptFolders: Object[], repairedCount: number }>}
+ *   `keptFolders`: `{ path, reason, hiddenMail }` for folders that looked empty but were kept.
  */
 async function pruneEmptyBranches(accountId, scopeRootFolder = null, options = {}) {
   const isDryRun = Boolean(options.dryRun);
   const assumeEmpty = options.assumeEmptyPaths || null;
   const prunedPaths = [];
   const virtualDeleted = new Set();
+  // Live only: folders kept because they hold mail are not checked again in later passes.
+  const settled = new Set();
+  const keptFolders = [];
+  const repairedPaths = new Set();
 
   // Up to 6 passes ensure deep chains (e.g. Root -> A -> B -> C -> D) collapse completely
   // from leaf D inward to A even when Thunderbird caches intermediate child counts.
@@ -1696,7 +1780,7 @@ async function pruneEmptyBranches(accountId, scopeRootFolder = null, options = {
     if (candidates.length === 0) break;
 
     for (const folder of candidates) {
-      if (virtualDeleted.has(folder.path)) continue;
+      if (virtualDeleted.has(folder.path) || settled.has(folder.path)) continue;
 
       try {
         if (isDryRun) {
@@ -1709,8 +1793,13 @@ async function pruneEmptyBranches(accountId, scopeRootFolder = null, options = {
           const allSubs = flattenFolderTree(await browser.folders.getSubFolders(folderRef, true));
           if (allSubs.some((sub) => !virtualDeleted.has(sub.path))) continue;
         } else {
-          const result = await removeFolderIfReallyEmpty(accountId, folder);
-          if (!result.removed) continue;
+          const result = await removeFolderIfReallyEmpty(accountId, folder, { repairedPaths });
+          if (!result.removed) {
+            // A parent with sub-folders may empty out in a later pass; anything else stays kept.
+            if (result.reason !== "has sub-folders") settled.add(folder.path);
+            if (result.notable) keptFolders.push({ path: folder.path, reason: result.reason, hiddenMail: result.hiddenMail || 0 });
+            continue;
+          }
         }
         virtualDeleted.add(folder.path);
         prunedPaths.push(folder.path);
@@ -1731,7 +1820,7 @@ async function pruneEmptyBranches(accountId, scopeRootFolder = null, options = {
     }
   }
 
-  return { deletedCount: prunedPaths.length, prunedPaths };
+  return { deletedCount: prunedPaths.length, prunedPaths, keptFolders, repairedCount: repairedPaths.size };
 }
 
 /**
@@ -1756,14 +1845,35 @@ async function runStandalonePruneEmptyBranches(selectedAccount, selectedFolder, 
   setStatusBadge(true, `Pruning empty folders in ${selectedFolder ? selectedFolder.name : targetLabel}...`);
 
   try {
+    const startedAt = Date.now();
     const result = await pruneEmptyBranches(accountId, selectedFolder || null, {
       dryRun: isDryRun
+    });
+
+    const kept = result.keptFolders || [];
+    await saveRunReport({
+      kind: "prune",
+      timestamp: startedAt,
+      rootPath: targetLabel,
+      mode: isDryRun ? "dry-run" : "live",
+      status: kept.length > 0 ? "completed-with-problems" : "completed",
+      autoRepair: canRepairFolders(),
+      counts: {
+        deleted: result.deletedCount,
+        kept: kept.length,
+        hiddenMail: kept.reduce((n, k) => n + (k.hiddenMail || 0), 0),
+        repaired: result.repairedCount || 0
+      },
+      prunedPaths: result.prunedPaths,
+      keptFolders: kept
     });
 
     await appendActivityLog(
       isDryRun ? "Dry-Run Prune" : "Prune Empty",
       targetLabel,
-      `${isDryRun ? "Would prune" : "Pruned"} ${result.deletedCount} empty folder(s) leaf-to-root`
+      `${isDryRun ? "Would prune" : "Pruned"} ${result.deletedCount} empty folder(s) leaf-to-root` +
+      (result.prunedPaths.length ? `: ${result.prunedPaths.join("; ")}` : "") +
+      (kept.length ? `. Kept ${kept.length} folder(s) that looked empty but were not (see Run Report)` : "")
     );
 
     if (isDryRun) {
@@ -2788,6 +2898,160 @@ async function getAllMessagesInFolder(folder) {
   return messages;
 }
 
+// ============================================================================
+// Automatic Folder Repair (Experiment API `folderRepair`, see folder-repair-api.js)
+// ============================================================================
+
+/** Longest wait for Thunderbird to rebuild one folder's index. */
+const FOLDER_REPAIR_TIMEOUT_MS = 120000;
+
+/** True when the bundled `folderRepair` Experiment API loaded (it needs Thunderbird's approval at install). */
+function canRepairFolders() {
+  return Boolean(browser.folderRepair && typeof browser.folderRepair.rebuild === "function");
+}
+
+/**
+ * Describes a folder's mail file through the Experiment API, or null when that is not possible.
+ * @param {Object} folder
+ * @returns {Promise<Object|null>} `{ found, local, locked, count, storeKnown, storeBytes, hasData }`
+ */
+async function inspectFolderStore(folder) {
+  if (!canRepairFolders() || !folder?.accountId || !folder.path) return null;
+  try {
+    return await browser.folderRepair.inspect(folder.accountId, folder.path);
+  } catch (err) {
+    console.warn(`[AutoSorter][DEBUG] Could not inspect the mail file of ${folder.path}`, err);
+    return null;
+  }
+}
+
+/**
+ * Rebuilds `folder`'s index, like Properties > Repair Folder, and waits for Thunderbird.
+ * The mail file itself is never changed.
+ * @param {Object} folder
+ * @returns {Promise<{ ok: boolean, reason: string }>}
+ */
+async function repairFolderIndex(folder) {
+  if (!canRepairFolders()) return { ok: false, reason: "automatic repair is not available" };
+  const wasRunning = isRunning;
+  const previousText = progressText;
+  setStatusBadge(true, `Repairing folder ${folder.name || folder.path}...`);
+  try {
+    const res = await browser.folderRepair.rebuild(folder.accountId, folder.path, FOLDER_REPAIR_TIMEOUT_MS);
+    console.info(`[AutoSorter][DEBUG] Repair Folder ${folder.path}:`, res);
+    return { ok: Boolean(res && res.ok), reason: (res && res.reason) || "" };
+  } catch (err) {
+    console.warn(`[AutoSorter][DEBUG] Repair Folder ${folder.path} failed`, err);
+    return { ok: false, reason: err && err.message ? err.message : String(err) };
+  } finally {
+    setStatusBadge(wasRunning, previousText);
+  }
+}
+
+/**
+ * Lists a folder's messages and Thunderbird's own count for it, without throwing.
+ * `stale` means Thunderbird could not list the folder, or (with `mismatchIsStale`) listed
+ * fewer emails than it counts; otherwise only "lists nothing but counts some" is stale.
+ * @param {Object} folder
+ * @param {{ mismatchIsStale?: boolean }} [options]
+ */
+async function readFolderOnce(folder, options = {}) {
+  let messages = [];
+  let error = null;
+  try {
+    messages = await getAllMessagesInFolder(folder);
+  } catch (err) {
+    error = err && err.message ? err.message : String(err);
+  }
+  const held = await countFolderMessages(folder);
+  const stale = Boolean(error) ||
+    (options.mismatchIsStale ? held > messages.length : messages.length === 0 && held > 0);
+  return { messages, held, error, stale };
+}
+
+/**
+ * Lists a folder's messages; when Thunderbird cannot read the folder (its index is out of
+ * date), repairs the index automatically once and lists it again.
+ * With `checkStore`, a folder that lists nothing is also repaired when its mail file holds data.
+ * @param {Object} folder
+ * @param {{ mismatchIsStale?: boolean, checkStore?: boolean }} [options]
+ * @returns {Promise<{
+ *   messages: Object[],
+ *   repair: null|{ path: string, ok: boolean, before: number, found: number, reason: string },
+ *   unreadable: null|{ path: string, count: number|null, error: string|null }
+ * }>}
+ */
+async function readFolderWithRepair(folder, options = {}) {
+  let read = await readFolderOnce(folder, options);
+  if (!read.stale && options.checkStore && read.messages.length === 0 && canRepairFolders()) {
+    // Thunderbird says empty: an index that is out of date can say so while the mail file
+    // still holds emails, so look at the file (it can also hold copies already moved out).
+    const store = await inspectFolderStore(folder);
+    if (store && store.found && store.local && store.hasData) read = { ...read, stale: true, storeOnly: true };
+  }
+  if (!read.stale) return { messages: read.messages, repair: null, unreadable: null };
+
+  let repair = null;
+  if (canRepairFolders()) {
+    const res = await repairFolderIndex(folder);
+    const again = await readFolderOnce(folder, options);
+    repair = {
+      path: folder.path,
+      ok: !again.stale,
+      before: read.messages.length,
+      found: again.messages.length,
+      reason: again.stale ? (res.reason || "Thunderbird still could not read it") : ""
+    };
+    if (!again.stale) {
+      // Only copies already moved out: nothing worth reporting.
+      if (read.storeOnly && again.messages.length === 0) repair = null;
+      return { messages: again.messages, repair, unreadable: null };
+    }
+    if (again.messages.length >= read.messages.length) read = again;
+  }
+  const missing = read.held > read.messages.length ? read.held - read.messages.length : null;
+  return {
+    messages: read.messages,
+    repair,
+    unreadable: { path: folder.path, count: missing, error: read.error }
+  };
+}
+
+/**
+ * Before a folder is deleted: if its mail file still holds data, rebuild its index and
+ * check again, because an out-of-date index can show a folder as empty while its mail
+ * file still holds emails. Returns null when it is safe to delete, else why it is kept.
+ * Without the Experiment API (or for a non-local folder) nothing more can be checked: null.
+ * @param {Object} folder A fresh folder object.
+ * @param {{ repairedPaths?: Set<string> }} [options]
+ * @returns {Promise<null|{ reason: string, hiddenMail: number }>}
+ */
+async function checkForHiddenMail(folder, options = {}) {
+  if (!canRepairFolders()) return null;
+  const store = await inspectFolderStore(folder);
+  if (!store || !store.found) {
+    return { reason: "could not check its mail file, so it was kept", hiddenMail: 0 };
+  }
+  if (!store.local) return null;
+  if (store.storeKnown && !store.hasData) return null;
+  if (options.repairedPaths && options.repairedPaths.has(folder.path)) return null;
+
+  const res = await repairFolderIndex(folder);
+  if (options.repairedPaths) options.repairedPaths.add(folder.path);
+  if (!res.ok) {
+    return { reason: `its mail file is not empty and its index could not be rebuilt to check it (${res.reason}), so it was kept`, hiddenMail: 0 };
+  }
+  const again = await readFolderOnce(folder);
+  if (again.error) {
+    return { reason: `Thunderbird could not read it after rebuilding its index (${again.error}), so it was kept`, hiddenMail: 0 };
+  }
+  const found = Math.max(again.messages.length, again.held);
+  if (found > 0) {
+    return { reason: `its index was out of date: rebuilding it found ${found} email(s), so it was kept`, hiddenMail: found };
+  }
+  return null;
+}
+
 /**
  * Finds an existing child folder (case-insensitive) or creates it—returning a
  * virtual placeholder object (`isDryRunPlaceholder: true`) when `isDryRun` is true.
@@ -3342,12 +3606,15 @@ function buildFolderBatches(groups, size) {
  * Creates the structured report saved as `lastRunReport` and shown on the dashboard.
  * @returns {Object}
  */
-/** Activity-log note for folders whose mail Thunderbird would not list (index out of date). */
+/** Activity-log note for folders repaired automatically and folders whose mail Thunderbird would not list. */
 function unreadableNote(report) {
+  const repaired = (report.repairedFolders || []).filter((r) => r.ok).length;
+  const repairedNote = repaired > 0 ? ` (repaired ${repaired} folder index(es) automatically)` : "";
   const list = report.unreadableFolders || [];
-  if (list.length === 0) return "";
-  const mail = list.reduce((n, f) => n + f.count, 0);
-  return ` (Thunderbird could not read ${list.length} folder(s) holding ${mail} emails; they were left out: see Run Report)`;
+  if (list.length === 0) return repairedNote;
+  const mail = list.reduce((n, f) => n + (f.count || 0), 0);
+  return repairedNote + ` (Thunderbird could not read ${list.length} folder(s)${mail ? ` holding ${mail} emails` : ""}` +
+    `${canRepairFolders() ? " even after an automatic repair" : ""}; they were left out: see Run Report)`;
 }
 
 function newRunReport(rootFolder, isDryRun) {
@@ -3357,6 +3624,8 @@ function newRunReport(rootFolder, isDryRun) {
     rootPath: rootFolder.path,
     mode: isDryRun ? "dry-run" : "live",
     status: "running",
+    autoRepair: canRepairFolders(),
+    repairedFolders: [],
     unreadableFolders: [],
     stage: "",
     error: null,
@@ -3491,17 +3760,17 @@ async function runHierarchicalSort(targetRootFolder, options = {}) {
       if (i % 10 === 0) {
         setStatusBadge(true, `Scanning folder ${i + 1}/${subtreeFolders.length} (${rawMessages.length} msgs)...`);
       }
-      const listed = await getAllMessagesInFolder(folder);
-      rawMessages.push(...listed);
-      if (listed.length === 0) {
-        // Thunderbird lists nothing from a folder whose index (.msf) is out of date
-        // ("NS_MSG_ERROR_FOLDER_SUMMARY_OUT_OF_DATE") although it still holds mail.
-        const held = await countFolderMessages(folder);
-        if (held > 0) report.unreadableFolders.push({ path: folder.path, count: held });
-      }
+      // Thunderbird lists nothing from a folder whose index (.msf) is out of date
+      // ("NS_MSG_ERROR_FOLDER_SUMMARY_OUT_OF_DATE") although it still holds mail: such a
+      // folder is repaired automatically and read again; if that fails it is reported.
+      const read = await readFolderWithRepair(folder);
+      rawMessages.push(...read.messages);
+      if (read.repair) report.repairedFolders.push(read.repair);
+      if (read.unreadable) report.unreadableFolders.push(read.unreadable);
     }
     report.counts.messagesScanned = rawMessages.length;
     report.counts.unreadableFolders = report.unreadableFolders.length;
+    report.counts.repairedFolders = report.repairedFolders.filter((r) => r.ok).length;
 
     const eligibleMessages = [];
     for (const msg of rawMessages) {

@@ -1,0 +1,29 @@
+[
+  {
+    "namespace": "folderRepair",
+    "description": "Rebuilds a local folder's index (.msf), as Folder Properties > Repair Folder does, and reports whether its mail file holds data.",
+    "functions": [
+      {
+        "name": "inspect",
+        "type": "function",
+        "async": true,
+        "description": "Describes a folder's mail file: whether it is a local folder, whether Thunderbird is busy with it, and whether the file holds any data.",
+        "parameters": [
+          { "name": "accountId", "type": "string" },
+          { "name": "path", "type": "string" }
+        ]
+      },
+      {
+        "name": "rebuild",
+        "type": "function",
+        "async": true,
+        "description": "Rebuilds a local folder's index from its mail file and waits until Thunderbird has finished. Never changes or removes the mail file.",
+        "parameters": [
+          { "name": "accountId", "type": "string" },
+          { "name": "path", "type": "string" },
+          { "name": "timeoutMs", "type": "integer", "optional": true }
+        ]
+      }
+    ]
+  }
+]
