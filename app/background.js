@@ -1,5 +1,5 @@
 /**
- * @fileoverview Background service script for Auto Hierarchical Sorter (v3.6.19).
+ * @fileoverview Background service script for Auto Hierarchical Sorter (v3.6.20).
  *
  * ============================================================================
  * ARCHITECTURE & STORAGE SCHEMA OVERVIEW (FOR HUMAN & MACHINE DEVELOPERS)
@@ -642,14 +642,14 @@ async function moveMessagesInChunks(ids, destFolder, labelPrefix = "Moving") {
       setStatusBadge(true, `${labelPrefix} ${destFolder.name} (${done}/${total})...`);
     }
     try {
-      await browser.messages.move(chunk, destFolder);
+      await browser.messages.move(chunk, folderId(destFolder));
       movedCount += chunk.length;
     } catch (err) {
       console.warn(`[AutoSorter][DEBUG] Batch move of ${chunk.length} msgs to ${destFolder.path} failed; retrying one-by-one`, err);
       // If a batch fails (e.g. one stale MessageHeader.id in the chunk), retry valid IDs one-by-one
       for (const singleId of chunk) {
         try {
-          await browser.messages.move([singleId], destFolder);
+          await browser.messages.move([singleId], folderId(destFolder));
           movedCount += 1;
         } catch (singleErr) {
           failedCount += 1;
@@ -1174,8 +1174,8 @@ async function applyStagedDryRunPlan() {
 
   try {
     if (kind === "sort") {
-      if (!plan.rootFolder) return;
-      await runHierarchicalSort(plan.rootFolder);
+      const root = await resolveStoredFolder(plan.rootFolder, "sorted");
+      if (root) await runHierarchicalSort(root);
     } else if (kind === "unsort") {
       if (plan.scope === "account") {
         await unsortAccountToInbox(plan.accountId, { dryRun: false, accountName: plan.targetName });
@@ -1235,7 +1235,7 @@ async function removeFolderIfReallyEmpty(accountId, folder) {
   }
   if (!live) return { removed: false, reason: "not found" };
   if (live.type === "inbox" || isProtectedSpecialFolder(live)) return { removed: false, reason: "protected" };
-  const ref = live.id || live;
+  const ref = folderId(live);
   try {
     const subs = await browser.folders.getSubFolders(ref, true);
     if (subs && subs.length > 0) return { removed: false, reason: "has sub-folders" };
@@ -1483,7 +1483,7 @@ async function collectSafeSubtree(rootFolder) {
   if (isProtectedSpecialFolder(rootFolder)) return [];
 
   const folders = [rootFolder];
-  const children = await browser.folders.getSubFolders(rootFolder, true);
+  const children = await browser.folders.getSubFolders(folderId(rootFolder), true);
 
   function walk(list, parentProtected) {
     for (const f of list) {
@@ -1701,7 +1701,7 @@ async function pruneEmptyBranches(accountId, scopeRootFolder = null, options = {
       try {
         if (isDryRun) {
           // Simulate the collapse: a folder counts as empty once everything below it would go.
-          const folderRef = folder.id || folder;
+          const folderRef = folderId(folder);
           if (!assumeEmpty || !assumeEmpty.has(folder.path)) {
             const remainingMsgs = await getAllMessagesInFolder(folderRef);
             if (remainingMsgs.length > 0) continue;
@@ -1856,7 +1856,7 @@ async function mergeFolderIntoTarget(sourceFolder, destParentFolder, options = {
 
     // `dstParent` is a real folder, or in a Dry-Run `{ path, exists }` for one that may not exist yet.
     async function mergeChildren(srcParent, dstParent) {
-      const children = await browser.folders.getSubFolders(srcParent, false);
+      const children = await browser.folders.getSubFolders(folderId(srcParent), false);
       for (const child of children) {
         if (isProtectedSpecialFolder(child)) continue;
         const childMsgs = await getAllMessagesInFolder(child);
@@ -2724,6 +2724,44 @@ function relatedIdentity(skel, fromDisplay, otherSkel, otherFromDisplay, relaySk
 // ============================================================================
 
 /**
+ * The form Thunderbird wants for a folder: its MailFolderId. Passing a whole MailFolder
+ * object is deprecated, and Thunderbird 161 cannot create sub-folders in a folder given
+ * without its id ("NS_MSG_CANT_CREATE_FOLDER"). Strings are already ids.
+ * @param {Object|string} folder
+ * @returns {Object|string}
+ */
+function folderId(folder) {
+  return folder && typeof folder === "object" ? (folder.id || folder) : folder;
+}
+
+/**
+ * Thunderbird's own message count for a folder (`folders.getFolderInfo`), or 0 when unknown.
+ * @param {Object} folder
+ * @returns {Promise<number>}
+ */
+async function countFolderMessages(folder) {
+  if (!browser.folders.getFolderInfo) return 0;
+  try {
+    const info = await browser.folders.getFolderInfo(folderId(folder));
+    return (info && info.totalMessageCount) || 0;
+  } catch (_) {
+    return 0;
+  }
+}
+
+/**
+ * Returns `folder` with its Thunderbird id, looking it up again by account and path when it
+ * was stored without one (e.g. a Dry-Run plan's root folder). Returns null if it has gone.
+ * @param {Object} folder
+ * @returns {Promise<Object|null>}
+ */
+async function withFolderId(folder) {
+  if (!folder || folder.id) return folder;
+  if (!folder.accountId || !folder.path) return folder;
+  return (await findFolderByPath(folder.accountId, folder.path)) || null;
+}
+
+/**
  * Lists all message headers in `folder` by paginating `browser.messages.list()`.
  * Reads from Thunderbird's `.msf` index without parsing full MIME bodies.
  * @param {Object} folder
@@ -2731,8 +2769,7 @@ function relatedIdentity(skel, fromDisplay, otherSkel, otherFromDisplay, relaySk
  */
 async function getAllMessagesInFolder(folder) {
   const messages = [];
-  const folderRef = folder && folder.id ? folder.id : folder;
-  let page = await browser.messages.list(folderRef);
+  let page = await browser.messages.list(folderId(folder));
   messages.push(...page.messages);
   let pageCount = 1;
   while (page.id) {
@@ -2762,7 +2799,7 @@ async function getAllMessagesInFolder(folder) {
  */
 async function getOrCreateChildFolder(parentFolder, targetName, isDryRun, createdPathsSet) {
   const safeName = sanitizeFolderSegment(targetName) || "Sorted";
-  const parentRef = parentFolder.id || parentFolder;
+  const parentRef = folderId(parentFolder);
 
   if (!parentFolder.isDryRunPlaceholder) {
     const children = await browser.folders.getSubFolders(parentRef, false);
@@ -2799,9 +2836,7 @@ async function getOrCreateChildFolder(parentFolder, targetName, isDryRun, create
       }
     }
     try {
-      // Alternate between MailFolderId and the full MailFolder object in case one form is rejected.
-      const ref = attempt % 2 === 1 && parentFolder.id ? parentFolder : parentRef;
-      return await browser.folders.create(ref, safeName);
+      return await browser.folders.create(parentRef, safeName);
     } catch (createErr) {
       if (!firstErr) firstErr = createErr;
       console.warn(`[AutoSorter][DEBUG] folders.create attempt ${attempt + 1} failed for "${safeName}" (raw "${targetName}") under ${parentFolder.path}`, createErr);
@@ -2824,7 +2859,7 @@ resetFolderCreateGuard();
 async function findExistingChild(parentFolder, safeName) {
   if (parentFolder.isDryRunPlaceholder) return null;
   try {
-    const children = await browser.folders.getSubFolders(parentFolder.id || parentFolder, false);
+    const children = await browser.folders.getSubFolders(folderId(parentFolder), false);
     return children.find((f) => f.name.toLowerCase() === safeName.toLowerCase()) || null;
   } catch (_) {
     return null;
@@ -3307,6 +3342,14 @@ function buildFolderBatches(groups, size) {
  * Creates the structured report saved as `lastRunReport` and shown on the dashboard.
  * @returns {Object}
  */
+/** Activity-log note for folders whose mail Thunderbird would not list (index out of date). */
+function unreadableNote(report) {
+  const list = report.unreadableFolders || [];
+  if (list.length === 0) return "";
+  const mail = list.reduce((n, f) => n + f.count, 0);
+  return ` (Thunderbird could not read ${list.length} folder(s) holding ${mail} emails; they were left out: see Run Report)`;
+}
+
 function newRunReport(rootFolder, isDryRun) {
   return {
     timestamp: Date.now(),
@@ -3314,6 +3357,7 @@ function newRunReport(rootFolder, isDryRun) {
     rootPath: rootFolder.path,
     mode: isDryRun ? "dry-run" : "live",
     status: "running",
+    unreadableFolders: [],
     stage: "",
     error: null,
     durationsMs: {},
@@ -3392,6 +3436,14 @@ function describeRiskyFolderName(name) {
  */
 async function runHierarchicalSort(targetRootFolder, options = {}) {
   const isDryRun = options.dryRun === true;
+  // A folder without its id (stored in a plan) is looked up again: Thunderbird 161 will not
+  // create sub-folders in a folder passed the old way.
+  const resolvedRoot = await withFolderId(targetRootFolder);
+  if (!resolvedRoot) {
+    await reportIssue("Error", targetRootFolder.path || "Sort", "Cannot sort: the folder no longer exists");
+    return;
+  }
+  targetRootFolder = resolvedRoot;
   const report = newRunReport(targetRootFolder, isDryRun);
   let currentStage = `Scanning ${targetRootFolder.path}`;
   let phaseStart = Date.now();
@@ -3439,9 +3491,17 @@ async function runHierarchicalSort(targetRootFolder, options = {}) {
       if (i % 10 === 0) {
         setStatusBadge(true, `Scanning folder ${i + 1}/${subtreeFolders.length} (${rawMessages.length} msgs)...`);
       }
-      rawMessages.push(...(await getAllMessagesInFolder(folder)));
+      const listed = await getAllMessagesInFolder(folder);
+      rawMessages.push(...listed);
+      if (listed.length === 0) {
+        // Thunderbird lists nothing from a folder whose index (.msf) is out of date
+        // ("NS_MSG_ERROR_FOLDER_SUMMARY_OUT_OF_DATE") although it still holds mail.
+        const held = await countFolderMessages(folder);
+        if (held > 0) report.unreadableFolders.push({ path: folder.path, count: held });
+      }
     }
     report.counts.messagesScanned = rawMessages.length;
+    report.counts.unreadableFolders = report.unreadableFolders.length;
 
     const eligibleMessages = [];
     for (const msg of rawMessages) {
@@ -3860,6 +3920,7 @@ async function runHierarchicalSort(targetRootFolder, options = {}) {
         `Planned ${report.counts.plannedMoves} moves into ${entries.length} folders (${toCreate.length} new)` +
         (report.counts.deferredByCap > 0 ? ` (${report.counts.deferredByCap} deferred by Max Messages Per Run cap)` : "") +
         ` (${report.counts.guardSkipped} skipped by guards)` +
+        unreadableNote(report) +
         (report.warnings.length ? ` — ${report.warnings.length} warning(s), see Run Report` : "")
       );
       await openExtensionTab("dashboard.html");
@@ -3899,7 +3960,7 @@ async function runHierarchicalSort(targetRootFolder, options = {}) {
           await new Promise((resolve) => setTimeout(resolve, waitMs));
         }
         try {
-          probe = await browser.folders.create(targetRootFolder.id || targetRootFolder, `AutoSorter-Check-${Date.now()}`);
+          probe = await browser.folders.create(folderId(targetRootFolder), `AutoSorter-Check-${Date.now()}`);
         } catch (probeErr) {
           probeErrors.push(probeErr);
           console.error(`[AutoSorter][DEBUG] Test folder attempt ${attempt + 1} under ${targetRootFolder.path} failed:`, probeErr);
@@ -3910,7 +3971,7 @@ async function runHierarchicalSort(targetRootFolder, options = {}) {
         const detail = lastErr && lastErr.message ? lastErr.message : String(lastErr);
         let childCount = null;
         try {
-          childCount = (await browser.folders.getSubFolders(targetRootFolder.id || targetRootFolder, false)).length;
+          childCount = (await browser.folders.getSubFolders(folderId(targetRootFolder), false)).length;
         } catch (_) {
           // only for the report
         }
@@ -3936,7 +3997,7 @@ async function runHierarchicalSort(targetRootFolder, options = {}) {
         return;
       }
       try {
-        await browser.folders.delete(probe);
+        await browser.folders.delete(folderId(probe));
         report.checks.push({ name: "Folder-creation test", ok: true, detail: `Created and removed ${probe.path}` });
       } catch (delErr) {
         report.checks.push({ name: "Folder-creation test", ok: true, detail: `Created ${probe.path}` });
@@ -4147,7 +4208,8 @@ async function runHierarchicalSort(targetRootFolder, options = {}) {
       (report.counts.deferredByFolderLimit > 0
         ? ` (${report.counts.deferredByFolderLimit} emails in ${report.counts.deferredBrands} top-level folders left for the next run by Max New Folders Per Run; ${nextStep})`
         : "") +
-      ` (${report.counts.guardSkipped} skipped by guards)`
+      ` (${report.counts.guardSkipped} skipped by guards)` +
+      unreadableNote(report)
     );
     if (sequenceState === "continuing") {
       loop.runs++;

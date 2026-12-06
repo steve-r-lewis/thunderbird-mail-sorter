@@ -1,4 +1,11 @@
-# Auto Hierarchical Sorter v3.6.19
+# Auto Hierarchical Sorter v3.6.20
+
+## Release Notes (v3.6.20)
+
+- **Fixed: "Apply This Sort Now" after a Preview failed with "Thunderbird refused to create a test folder".** The preview stored the folder without Thunderbird's internal id, and Thunderbird 161 will not create folders from that form (`NS_MSG_CANT_CREATE_FOLDER`). Apply now looks the folder up again first. Running "Run Now" straight from the right-click menu was not affected.
+- **Every folder call now passes the folder id.** `folders.create`, `getSubFolders`, `getFolderInfo`, `delete`, `messages.list` and `messages.move` no longer get the whole folder object, which Thunderbird has deprecated since version 121. This removes the "requires to specify a MailFolderId" warnings from the Error Console and stops the first test-folder attempts failing.
+- **Folders Thunderbird cannot read are reported.** When Thunderbird's index for a folder is out of date (`NS_MSG_ERROR_FOLDER_SUMMARY_OUT_OF_DATE`), the add-on sees no emails in it, so they were silently left out of the sort. The Run Report now lists these folders and how many emails each holds, and the activity log mentions them. To fix one, click it once in Thunderbird so it rebuilds, or right-click it and choose Properties, then Repair Folder. Then run the sort again.
+- To upgrade, install the new XPI over the old one. Do not uninstall first: uninstalling deletes your settings, aliases and undo history.
 
 ## Release Notes (v3.6.19)
 

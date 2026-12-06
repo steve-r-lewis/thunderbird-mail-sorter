@@ -1,7 +1,7 @@
 {
   "manifest_version": 2,
   "name": "Auto Hierarchical Sorter",
-  "version": "3.6.19",
+  "version": "3.6.20",
   "description": "Recursively auto-sorts or unsorts Thunderbird accounts and folder trees with optional startup catch-up sort on launch, centralised error and warning reporting, Complementary Message Filter Exporter, debounced settle delay, quiet-hours scheduling, chunked POP3 batch moves, Visual Dry-Run Preview, Undo Last Sort, Active Mail Guards, Self-Learning Aliases, and a Toolbar Status Popup.",
   "permissions": [
     "accountsRead",
