@@ -1,5 +1,5 @@
 /**
- * @fileoverview Background service script for Auto Hierarchical Sorter (v3.6.21).
+ * @fileoverview Background service script for Auto Hierarchical Sorter (v3.6.22).
  *
  * ============================================================================
  * ARCHITECTURE & STORAGE SCHEMA OVERVIEW (FOR HUMAN & MACHINE DEVELOPERS)
@@ -930,6 +930,12 @@ async function executeRebuildContextMenus() {
   }
 
   browser.menus.create({
+    id: "repair-branch-indexes",
+    title: "Repair All Folders in this Branch",
+    contexts: ["folder_pane"]
+  });
+
+  browser.menus.create({
     id: "sep-options",
     type: "separator",
     contexts: ["folder_pane"]
@@ -1090,6 +1096,13 @@ browser.menus.onClicked.addListener(async (info) => {
       }
     } catch (err) {
       await reportIssue("Error", selectedFolder?.path || selectedAccount?.name || "Unsort", "Unsort to Inbox failed", err);
+      setStatusBadge(false);
+    }
+  } else if (action === "repair-branch-indexes") {
+    try {
+      await repairBranchFolders(selectedAccount, selectedFolder);
+    } catch (err) {
+      await reportIssue("Error", selectedFolder?.path || selectedAccount?.name || "Repair", "Repair All Folders failed", err);
       setStatusBadge(false);
     }
   } else if (action === "prune-empty-folders") {
@@ -1577,9 +1590,10 @@ async function executeUnsortToInbox(candidateFolders, inboxFolder, scopeRootFold
     stage: "",
     error: null,
     autoRepair: canRepairFolders(),
-    counts: { foldersScanned: 0, foldersWithMail: 0, messagesFound: 0, moved: 0, moveFailed: 0, emptyFolders: 0, leftBehind: 0, repaired: 0 },
+    counts: { foldersScanned: 0, foldersWithMail: 0, messagesFound: 0, moved: 0, moveFailed: 0, emptyFolders: 0, leftBehind: 0, repaired: 0, outOfDateFolders: 0 },
     repairedFolders: [],
     unreadableFolders: [],
+    outOfDateFolders: [],
     leftBehind: []
   };
   try {
@@ -1591,18 +1605,41 @@ async function executeUnsortToInbox(candidateFolders, inboxFolder, scopeRootFold
     const moveEntries = [];
     const failedByPath = new Map();
 
-    for (let i = 0; i < deepestFirst.length; i++) {
-      const folder = deepestFirst[i];
-      report.stage = `Reading ${folder.path}`;
-      if (i % 10 === 0) {
-        setStatusBadge(true, `${isDryRun ? "Previewing unsort" : "Unsorting"}: folder ${i + 1}/${deepestFirst.length}...`);
+    // Every folder is read (and repaired where needed) before anything moves, so that when
+    // many folders are out of date at once the unsort stops without changing anything.
+    // One unreadable folder does not stop the rest of the unsort.
+    report.stage = "Reading the folders";
+    const scan = await readFoldersWithRepair(deepestFirst, {
+      mismatchIsStale: true,
+      checkStore: true,
+      onProgress(i, total, phase) {
+        if (i % 10 !== 0) return;
+        setStatusBadge(true, phase === "read"
+          ? `${isDryRun ? "Previewing unsort" : "Unsorting"}: reading folder ${i + 1}/${total}...`
+          : `Repairing folder index ${i + 1}/${total}...`);
       }
-      // One unreadable folder no longer stops the rest of the unsort.
-      const read = await readFolderWithRepair(folder, { mismatchIsStale: true, checkStore: true });
-      if (read.repair) report.repairedFolders.push(read.repair);
-      if (read.unreadable) report.unreadableFolders.push(read.unreadable);
-      const msgs = read.messages;
+    });
+    report.outOfDateFolders = scan.outOfDatePaths;
+    report.counts.outOfDateFolders = scan.outOfDatePaths.length;
+    if (scan.tooManyOutOfDate) {
+      const advice = massStaleAdvice(scan.tooManyOutOfDate.length);
+      report.status = "aborted";
+      report.error = advice;
+      report.massOutOfDate = true;
+      await saveRunReport(report);
+      await reportIssue("Error", report.rootPath, `${isDryRun ? "Unsort preview" : "Unsort"} stopped before moving anything: ${advice}`);
+      if (isDryRun) await openExtensionTab("dashboard.html");
+      return;
+    }
+    report.repairedFolders.push(...scan.repairedFolders);
+    report.unreadableFolders.push(...scan.unreadableFolders);
+
+    for (let i = 0; i < scan.results.length; i++) {
+      const { folder, messages: msgs } = scan.results[i];
       if (msgs.length === 0) continue;
+      if (!isDryRun) {
+        setStatusBadge(true, `Unsorting: folder ${i + 1}/${scan.results.length}...`);
+      }
 
       report.counts.foldersWithMail++;
       report.counts.messagesFound += msgs.length;
@@ -1759,8 +1796,11 @@ function flattenFolderTree(list) {
  * @param {Object|null} [scopeRootFolder=null] Optional subtree root; null prunes the full account.
  * @param {{ dryRun?: boolean, assumeEmptyPaths?: Set<string>|null }} [options={}]
  *   `assumeEmptyPaths` (Dry-Run only): folders whose mail the previewed action would move out.
- * @returns {Promise<{ deletedCount: number, prunedPaths: string[], keptFolders: Object[], repairedCount: number }>}
+ * @returns {Promise<{ deletedCount: number, prunedPaths: string[], keptFolders: Object[], repairedCount: number,
+ *   outOfDatePaths: string[], tooManyOutOfDate: string[]|null }>}
  *   `keptFolders`: `{ path, reason, hiddenMail }` for folders that looked empty but were kept.
+ *   `tooManyOutOfDate`: set (and nothing pruned) when more than MASS_STALE_LIMIT folders
+ *   have an out-of-date index.
  */
 async function pruneEmptyBranches(accountId, scopeRootFolder = null, options = {}) {
   const isDryRun = Boolean(options.dryRun);
@@ -1771,6 +1811,22 @@ async function pruneEmptyBranches(accountId, scopeRootFolder = null, options = {
   const settled = new Set();
   const keptFolders = [];
   const repairedPaths = new Set();
+
+  // Before anything is deleted: how many folders does Thunderbird report as out of date?
+  // Many at once means Thunderbird is busy or the mail files were changed from outside.
+  const outOfDate = new Map(); // path -> inspect result
+  if (canRepairFolders()) {
+    const all = await collectPrunableFoldersLeafFirst(accountId, scopeRootFolder);
+    for (let i = 0; i < all.length; i++) {
+      if (i % 20 === 0) setStatusBadge(true, `Checking folder indexes ${i + 1}/${all.length}...`);
+      const store = await inspectFolderStore(all[i]);
+      if (indexIsOutOfDate(store)) outOfDate.set(all[i].path, store);
+    }
+    if (outOfDate.size > MASS_STALE_LIMIT) {
+      const paths = [...outOfDate.keys()];
+      return { deletedCount: 0, prunedPaths: [], keptFolders: [], repairedCount: 0, outOfDatePaths: paths, tooManyOutOfDate: paths };
+    }
+  }
 
   // Up to 6 passes ensure deep chains (e.g. Root -> A -> B -> C -> D) collapse completely
   // from leaf D inward to A even when Thunderbird caches intermediate child counts.
@@ -1789,6 +1845,12 @@ async function pruneEmptyBranches(accountId, scopeRootFolder = null, options = {
           if (!assumeEmpty || !assumeEmpty.has(folder.path)) {
             const remainingMsgs = await getAllMessagesInFolder(folderRef);
             if (remainingMsgs.length > 0) continue;
+            const stale = outOfDate.get(folder.path);
+            if (stale && stale.hasData !== false) {
+              // A live prune repairs the index and looks again before deleting; the preview cannot.
+              keptFolders.push({ path: folder.path, reason: "its index is out of date, so a live prune repairs it and checks again before deleting", hiddenMail: 0 });
+              continue;
+            }
           }
           const allSubs = flattenFolderTree(await browser.folders.getSubFolders(folderRef, true));
           if (allSubs.some((sub) => !virtualDeleted.has(sub.path))) continue;
@@ -1820,7 +1882,10 @@ async function pruneEmptyBranches(accountId, scopeRootFolder = null, options = {
     }
   }
 
-  return { deletedCount: prunedPaths.length, prunedPaths, keptFolders, repairedCount: repairedPaths.size };
+  return {
+    deletedCount: prunedPaths.length, prunedPaths, keptFolders, repairedCount: repairedPaths.size,
+    outOfDatePaths: [...outOfDate.keys()], tooManyOutOfDate: null
+  };
 }
 
 /**
@@ -1850,6 +1915,27 @@ async function runStandalonePruneEmptyBranches(selectedAccount, selectedFolder, 
       dryRun: isDryRun
     });
 
+    if (result.tooManyOutOfDate) {
+      const advice = massStaleAdvice(result.tooManyOutOfDate.length);
+      await saveRunReport({
+        kind: "prune",
+        timestamp: startedAt,
+        rootPath: targetLabel,
+        mode: isDryRun ? "dry-run" : "live",
+        status: "aborted",
+        error: advice,
+        massOutOfDate: true,
+        autoRepair: canRepairFolders(),
+        counts: { deleted: 0, kept: 0, hiddenMail: 0, repaired: 0, outOfDateFolders: result.tooManyOutOfDate.length },
+        prunedPaths: [],
+        keptFolders: [],
+        outOfDateFolders: result.tooManyOutOfDate
+      });
+      await reportIssue("Error", targetLabel, `${isDryRun ? "Prune preview" : "Prune"} stopped before deleting anything: ${advice}`);
+      if (isDryRun) await openExtensionTab("dashboard.html");
+      return;
+    }
+
     const kept = result.keptFolders || [];
     await saveRunReport({
       kind: "prune",
@@ -1862,10 +1948,12 @@ async function runStandalonePruneEmptyBranches(selectedAccount, selectedFolder, 
         deleted: result.deletedCount,
         kept: kept.length,
         hiddenMail: kept.reduce((n, k) => n + (k.hiddenMail || 0), 0),
-        repaired: result.repairedCount || 0
+        repaired: result.repairedCount || 0,
+        outOfDateFolders: (result.outOfDatePaths || []).length
       },
       prunedPaths: result.prunedPaths,
-      keptFolders: kept
+      keptFolders: kept,
+      outOfDateFolders: result.outOfDatePaths || []
     });
 
     await appendActivityLog(
@@ -2949,11 +3037,145 @@ async function repairFolderIndex(folder) {
 }
 
 /**
+ * Every folder in the branch (protected ones too: a repair never touches the mail itself).
+ * @param {Object|null} selectedAccount
+ * @param {Object|null} selectedFolder
+ * @returns {Promise<Object[]>}
+ */
+async function collectBranchFolders(selectedAccount, selectedFolder) {
+  const folders = [];
+  function walk(list) {
+    for (const f of list || []) {
+      folders.push(f);
+      if (f.subFolders && f.subFolders.length > 0) walk(f.subFolders);
+    }
+  }
+  if (selectedFolder) {
+    folders.push(selectedFolder);
+    walk(await browser.folders.getSubFolders(folderId(selectedFolder), true));
+  } else if (selectedAccount) {
+    const account = await browser.accounts.get(selectedAccount.id, true);
+    walk(account && account.folders);
+  }
+  return folders;
+}
+
+/**
+ * "Repair All Folders in this Branch": rebuilds the index of every folder in the branch
+ * whose index Thunderbird reports as out of date, missing or unreadable, one at a time,
+ * like Properties > Repair Folder. Mail files are never changed, nothing is moved.
+ * @param {Object|null} selectedAccount
+ * @param {Object|null} selectedFolder
+ * @returns {Promise<Object>} the saved report
+ */
+async function repairBranchFolders(selectedAccount, selectedFolder) {
+  const target = selectedFolder?.path || selectedAccount?.name || "Account";
+  if (!canRepairFolders()) {
+    await reportIssue("Warning", target, "Automatic folder repair is not available in this Thunderbird; use Properties > Repair Folder on each folder instead.");
+    return null;
+  }
+  if (isRunning) {
+    await reportIssue("Warning", target, "Another action is running; try Repair All Folders again when it has finished.");
+    return null;
+  }
+  const startedAt = Date.now();
+  const report = {
+    kind: "repair",
+    timestamp: startedAt,
+    rootPath: target,
+    mode: "live",
+    status: "completed",
+    autoRepair: true,
+    counts: { checked: 0, outOfDate: 0, repaired: 0, failed: 0, skipped: 0 },
+    repairedFolders: [],
+    failedFolders: [],
+    skippedFolders: []
+  };
+  setStatusBadge(true, "Repairing folders: listing the branch...");
+  try {
+    const folders = await collectBranchFolders(selectedAccount, selectedFolder);
+    for (let i = 0; i < folders.length; i++) {
+      const folder = folders[i];
+      setStatusBadge(true, `Repairing folders: checking ${i + 1}/${folders.length}...`);
+      const store = await inspectFolderStore(folder);
+      if (!store || !store.found) continue;
+      if (!store.local) continue; // IMAP and other server folders are rebuilt by their server.
+      report.counts.checked++;
+      if (store.index === "ok" || !store.index) continue;
+      report.counts.outOfDate++;
+      if (store.locked) {
+        report.counts.skipped++;
+        report.skippedFolders.push({ path: folder.path, error: "Thunderbird is busy with this folder (it is locked)" });
+        continue;
+      }
+      setStatusBadge(true, `Repairing folders: ${folder.name || folder.path} (${i + 1}/${folders.length})...`);
+      const res = await repairFolderIndex(folder);
+      if (res.ok) {
+        report.counts.repaired++;
+        report.repairedFolders.push({ path: folder.path, count: await countFolderMessages(folder), before: store.index });
+      } else {
+        report.counts.failed++;
+        report.failedFolders.push({ path: folder.path, error: res.reason || "the repair did not finish" });
+      }
+    }
+    if (report.counts.failed > 0 || report.counts.skipped > 0) report.status = "completed-with-problems";
+    const c = report.counts;
+    const summary = c.outOfDate === 0
+      ? `Checked ${c.checked} folder(s); every index was up to date.`
+      : `Checked ${c.checked} folder(s); ${c.outOfDate} needed repair: ${c.repaired} repaired` +
+        (c.failed ? `, ${c.failed} failed` : "") + (c.skipped ? `, ${c.skipped} skipped (busy)` : "") + ".";
+    report.summary = summary;
+    await saveRunReport(report);
+    await appendActivityLog("Repair", target, summary);
+    if (c.failed > 0 || c.skipped > 0) {
+      await reportIssue("Warning", target, `${summary} Wait a few minutes or restart Thunderbird, then try again.`);
+    }
+  } catch (err) {
+    report.status = "failed";
+    report.error = err && err.message ? err.message : String(err);
+    await saveRunReport(report);
+    throw err;
+  } finally {
+    setStatusBadge(false);
+  }
+  await openExtensionTab("dashboard.html");
+  return report;
+}
+
+/**
+ * More out-of-date folders than this in one scan stop the action before anything changes:
+ * Thunderbird is then busy (compacting) or its mail files were changed from outside, and
+ * repairing them one by one in the middle of a sort is not the answer.
+ */
+const MASS_STALE_LIMIT = 10;
+
+/** What to do when many folders' indexes are out of date at once. */
+function massStaleAdvice(count) {
+  return `Thunderbird has marked the index of ${count} folders as out of date (more than ${MASS_STALE_LIMIT}), ` +
+    "so nothing was changed. This usually means Thunderbird is compacting folders, or something outside " +
+    "Thunderbird (OneDrive, a backup tool, antivirus) changed the mail files. Wait a few minutes or restart " +
+    "Thunderbird (File > Exit, then check Task Manager that thunderbird.exe has gone) and try again. If it " +
+    "persists, right-click the folder and choose \"Repair All Folders in this Branch\".";
+}
+
+/** True when Thunderbird reported the folder's index as out of date (or missing while its mail file holds data). */
+function indexIsOutOfDate(store) {
+  if (!store || !store.found) return false;
+  if (store.index === "out-of-date") return true;
+  return store.index === "missing" && store.hasData === true;
+}
+
+/**
  * Lists a folder's messages and Thunderbird's own count for it, without throwing.
  * `stale` means Thunderbird could not list the folder, or (with `mismatchIsStale`) listed
  * fewer emails than it counts; otherwise only "lists nothing but counts some" is stale.
+ * Thunderbird 161 catches an out-of-date index itself and lists the folder as empty (its
+ * count fails too), so a folder that lists nothing is also asked directly, through the
+ * `folderRepair` Experiment API, whether its index is out of date.
  * @param {Object} folder
  * @param {{ mismatchIsStale?: boolean }} [options]
+ * @returns {Promise<{ messages: Object[], held: number, error: string|null, stale: boolean, outOfDate: boolean, store: Object|null }>}
+ *   `outOfDate`: Thunderbird reported the index out of date (counts towards MASS_STALE_LIMIT).
  */
 async function readFolderOnce(folder, options = {}) {
   let messages = [];
@@ -2964,33 +3186,42 @@ async function readFolderOnce(folder, options = {}) {
     error = err && err.message ? err.message : String(err);
   }
   const held = await countFolderMessages(folder);
-  const stale = Boolean(error) ||
+  let stale = Boolean(error) ||
     (options.mismatchIsStale ? held > messages.length : messages.length === 0 && held > 0);
-  return { messages, held, error, stale };
+  let outOfDate = Boolean(error && /SUMMARY_OUT_OF_DATE/.test(error));
+  let store = null;
+  if (messages.length === 0 && canRepairFolders()) {
+    store = await inspectFolderStore(folder);
+    if (indexIsOutOfDate(store)) {
+      stale = true;
+      outOfDate = true;
+      if (!error) error = "Thunderbird reports this folder's index as out of date (it lists the folder as empty)";
+    }
+  }
+  if (stale && !outOfDate && held > messages.length) outOfDate = true;
+  return { messages, held, error, stale, outOfDate, store };
 }
 
 /**
- * Lists a folder's messages; when Thunderbird cannot read the folder (its index is out of
- * date), repairs the index automatically once and lists it again.
- * With `checkStore`, a folder that lists nothing is also repaired when its mail file holds data.
- * @param {Object} folder
- * @param {{ mismatchIsStale?: boolean, checkStore?: boolean }} [options]
- * @returns {Promise<{
- *   messages: Object[],
- *   repair: null|{ path: string, ok: boolean, before: number, found: number, reason: string },
- *   unreadable: null|{ path: string, count: number|null, error: string|null }
- * }>}
+ * First read of a folder for `readFoldersWithRepair`: like `readFolderOnce`, and with
+ * `checkStore` a folder that lists nothing while its mail file holds data is marked
+ * `storeOnly` (worth one repair, but not counted as out of date: after an unsort every
+ * emptied folder still holds the moved-out copies until Thunderbird compacts it).
  */
-async function readFolderWithRepair(folder, options = {}) {
+async function firstReadOfFolder(folder, options = {}) {
   let read = await readFolderOnce(folder, options);
   if (!read.stale && options.checkStore && read.messages.length === 0 && canRepairFolders()) {
-    // Thunderbird says empty: an index that is out of date can say so while the mail file
-    // still holds emails, so look at the file (it can also hold copies already moved out).
-    const store = await inspectFolderStore(folder);
+    const store = read.store || await inspectFolderStore(folder);
     if (store && store.found && store.local && store.hasData) read = { ...read, stale: true, storeOnly: true };
   }
-  if (!read.stale) return { messages: read.messages, repair: null, unreadable: null };
+  return read;
+}
 
+/**
+ * Repairs a folder whose first read was stale, reads it again and returns the outcome.
+ * @returns {Promise<{ messages: Object[], repair: Object|null, unreadable: Object|null }>}
+ */
+async function repairAndReadAgain(folder, read, options = {}) {
   let repair = null;
   if (canRepairFolders()) {
     const res = await repairFolderIndex(folder);
@@ -3015,6 +3246,67 @@ async function readFolderWithRepair(folder, options = {}) {
     repair,
     unreadable: { path: folder.path, count: missing, error: read.error }
   };
+}
+
+/**
+ * Lists a folder's messages; when Thunderbird cannot read the folder (its index is out of
+ * date), repairs the index automatically once and lists it again.
+ * With `checkStore`, a folder that lists nothing is also repaired when its mail file holds data.
+ * @param {Object} folder
+ * @param {{ mismatchIsStale?: boolean, checkStore?: boolean }} [options]
+ * @returns {Promise<{
+ *   messages: Object[],
+ *   repair: null|{ path: string, ok: boolean, before: number, found: number, reason: string },
+ *   unreadable: null|{ path: string, count: number|null, error: string|null }
+ * }>}
+ */
+async function readFolderWithRepair(folder, options = {}) {
+  const read = await firstReadOfFolder(folder, options);
+  if (!read.stale) return { messages: read.messages, repair: null, unreadable: null };
+  return repairAndReadAgain(folder, read, options);
+}
+
+/**
+ * Reads every folder in `folders` (in order), then repairs the ones Thunderbird could not
+ * read and reads them again. If more than MASS_STALE_LIMIT folders have an out-of-date
+ * index, nothing is repaired: `tooManyOutOfDate` lists them and the caller stops.
+ * @param {Object[]} folders
+ * @param {{ mismatchIsStale?: boolean, checkStore?: boolean, onProgress?: Function }} [options]
+ *   `onProgress(i, total, phase)`: phase "read" or "repair".
+ * @returns {Promise<{
+ *   results: Array<{ folder: Object, messages: Object[] }>,
+ *   repairedFolders: Object[], unreadableFolders: Object[],
+ *   outOfDatePaths: string[], tooManyOutOfDate: string[]|null
+ * }>}
+ */
+async function readFoldersWithRepair(folders, options = {}) {
+  const progress = typeof options.onProgress === "function" ? options.onProgress : () => {};
+  const firstReads = [];
+  for (let i = 0; i < folders.length; i++) {
+    progress(i, folders.length, "read");
+    firstReads.push(await firstReadOfFolder(folders[i], options));
+  }
+  const outOfDatePaths = folders.filter((f, i) => firstReads[i].outOfDate).map((f) => f.path);
+  const out = { results: [], repairedFolders: [], unreadableFolders: [], outOfDatePaths, tooManyOutOfDate: null };
+  if (outOfDatePaths.length > MASS_STALE_LIMIT) {
+    out.tooManyOutOfDate = outOfDatePaths;
+    return out;
+  }
+  const staleCount = firstReads.filter((r) => r.stale).length;
+  let repairIndex = 0;
+  for (let i = 0; i < folders.length; i++) {
+    const read = firstReads[i];
+    if (!read.stale) {
+      out.results.push({ folder: folders[i], messages: read.messages });
+      continue;
+    }
+    progress(repairIndex++, staleCount, "repair");
+    const res = await repairAndReadAgain(folders[i], read, options);
+    if (res.repair) out.repairedFolders.push(res.repair);
+    if (res.unreadable) out.unreadableFolders.push(res.unreadable);
+    out.results.push({ folder: folders[i], messages: res.messages });
+  }
+  return out;
 }
 
 /**
@@ -3465,6 +3757,22 @@ const PROBE_FAILURE_ADVICE =
   "Task Manager that thunderbird.exe has gone), or the folder's files need repair (right-click the folder, " +
   "Properties > Repair Folder). The add-on console (Debugging tab > Inspect) shows Thunderbird's own error.";
 
+/**
+ * When the scan just before a refused test folder met out-of-date folder indexes, that is
+ * the likely cause: say so first. Returns "" otherwise.
+ */
+function probeStaleNote(report) {
+  const touched = new Set([
+    ...(report.outOfDateFolders || []),
+    ...(report.repairedFolders || []).map((r) => r.path),
+    ...(report.unreadableFolders || []).map((u) => u.path)
+  ]).size;
+  if (touched === 0) return "";
+  return `This scan found ${touched} folder(s) whose index was out of date, ` +
+    "which is the most likely cause: Thunderbird was probably busy (compacting folders) or its mail files were " +
+    "changed from outside (OneDrive, a backup tool, antivirus). Wait a few minutes or restart Thunderbird, then try again. ";
+}
+
 /** Sorts running right now; an automatic follow-on run waits for them. */
 let activeSortCount = 0;
 
@@ -3627,6 +3935,7 @@ function newRunReport(rootFolder, isDryRun) {
     autoRepair: canRepairFolders(),
     repairedFolders: [],
     unreadableFolders: [],
+    outOfDateFolders: [],
     stage: "",
     error: null,
     durationsMs: {},
@@ -3753,21 +4062,37 @@ async function runHierarchicalSort(targetRootFolder, options = {}) {
       }
     }
 
-    const rawMessages = [];
-    for (let i = 0; i < subtreeFolders.length; i++) {
-      const folder = subtreeFolders[i];
-      currentStage = `Listing messages in ${folder.path}`;
-      if (i % 10 === 0) {
-        setStatusBadge(true, `Scanning folder ${i + 1}/${subtreeFolders.length} (${rawMessages.length} msgs)...`);
+    // Thunderbird lists nothing from a folder whose index (.msf) is out of date
+    // ("NS_MSG_ERROR_FOLDER_SUMMARY_OUT_OF_DATE") although it still holds mail: such a
+    // folder is repaired automatically and read again; if that fails it is reported.
+    // When many folders are out of date at once, the sort stops before planning.
+    currentStage = `Listing messages in ${targetRootFolder.path} and its sub-folders`;
+    const scan = await readFoldersWithRepair(subtreeFolders, {
+      onProgress(i, total, phase) {
+        if (i % 10 !== 0) return;
+        setStatusBadge(true, phase === "read"
+          ? `Scanning folder ${i + 1}/${total}...`
+          : `Repairing folder index ${i + 1}/${total}...`);
       }
-      // Thunderbird lists nothing from a folder whose index (.msf) is out of date
-      // ("NS_MSG_ERROR_FOLDER_SUMMARY_OUT_OF_DATE") although it still holds mail: such a
-      // folder is repaired automatically and read again; if that fails it is reported.
-      const read = await readFolderWithRepair(folder);
-      rawMessages.push(...read.messages);
-      if (read.repair) report.repairedFolders.push(read.repair);
-      if (read.unreadable) report.unreadableFolders.push(read.unreadable);
+    });
+    report.outOfDateFolders = scan.outOfDatePaths;
+    report.counts.outOfDateFolders = scan.outOfDatePaths.length;
+    if (scan.tooManyOutOfDate) {
+      const advice = massStaleAdvice(scan.tooManyOutOfDate.length);
+      report.status = "aborted";
+      report.stage = "Scan: reading the folders";
+      report.error = advice;
+      report.massOutOfDate = true;
+      endPhase("scan");
+      await saveRunReport(report);
+      await reportIssue("Error", targetRootFolder.path, `${isDryRun ? "Preview" : "Sort"} stopped before planning: ${advice}`);
+      if (isDryRun) await openExtensionTab("dashboard.html");
+      return;
     }
+    const rawMessages = [];
+    for (const r of scan.results) rawMessages.push(...r.messages);
+    report.repairedFolders.push(...scan.repairedFolders);
+    report.unreadableFolders.push(...scan.unreadableFolders);
     report.counts.messagesScanned = rawMessages.length;
     report.counts.unreadableFolders = report.unreadableFolders.length;
     report.counts.repairedFolders = report.repairedFolders.filter((r) => r.ok).length;
@@ -4251,16 +4576,17 @@ async function runHierarchicalSort(targetRootFolder, options = {}) {
             `${probeErrors.length} times over ${Math.round(PROBE_RETRY_DELAYS_MS.reduce((a, b) => a + b, 0) / 1000)} seconds: ${detail}` +
             (childCount !== null ? ` (${targetRootFolder.path} has ${childCount} sub-folders now)` : "")
         });
+        const staleNote = probeStaleNote(report);
         report.status = "aborted";
         report.stage = currentStage;
-        report.error = `${detail}. ${PROBE_FAILURE_ADVICE}`;
+        report.error = `${detail}. ${staleNote}${PROBE_FAILURE_ADVICE}`;
         report.probeFailed = true;
         endPhase("check");
         await saveRunReport(report);
         await reportIssue(
           "Error",
           targetRootFolder.path,
-          `Sort stopped before moving anything: Thunderbird refused to create a test folder (${probeErrors.length} tries). ${PROBE_FAILURE_ADVICE}`,
+          `Sort stopped before moving anything: Thunderbird refused to create a test folder (${probeErrors.length} tries). ${staleNote}${PROBE_FAILURE_ADVICE}`,
           lastErr
         );
         return;

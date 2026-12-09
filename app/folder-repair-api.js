@@ -84,6 +84,51 @@
     }
   }
 
+  /** Thunderbird's "the index (.msf) is out of date" result code. */
+  const NS_MSG_ERROR_FOLDER_SUMMARY_OUT_OF_DATE = 0x80550005;
+  /** Thunderbird's "the index (.msf) is missing" result code. */
+  const NS_MSG_ERROR_FOLDER_SUMMARY_MISSING = 0x80550006;
+
+  /**
+   * Whether Thunderbird can open the folder's index. Thunderbird's own message listing
+   * swallows an out-of-date index and reports the folder as empty, so this asks directly.
+   * A database this opens just to check is closed again.
+   * @returns {{ index: "ok"|"out-of-date"|"missing"|"error", indexError: string|null }}
+   */
+  function describeIndex(folder) {
+    let wasOpen = true;
+    try {
+      wasOpen = Boolean(folder.databaseOpen);
+    } catch (_) {
+      // unknown: leave it as it is
+    }
+    try {
+      const db = folder.msgDatabase;
+      if (!db) return { index: "error", indexError: "no index" };
+      let valid = true;
+      try {
+        valid = db.summaryValid !== false;
+      } catch (_) {
+        // older Thunderbird: assume valid
+      }
+      if (!wasOpen) {
+        try {
+          folder.msgDatabase = null;
+        } catch (_) {
+          // stays cached; harmless
+        }
+      }
+      return valid ? { index: "ok", indexError: null } : { index: "out-of-date", indexError: "the index is marked out of date" };
+    } catch (err) {
+      const code = err && typeof err.result === "number" ? err.result >>> 0 : null;
+      if (code === NS_MSG_ERROR_FOLDER_SUMMARY_OUT_OF_DATE) return { index: "out-of-date", indexError: "NS_MSG_ERROR_FOLDER_SUMMARY_OUT_OF_DATE" };
+      if (code === NS_MSG_ERROR_FOLDER_SUMMARY_MISSING) return { index: "missing", indexError: "NS_MSG_ERROR_FOLDER_SUMMARY_MISSING" };
+      const text = errorText(err);
+      if (/SUMMARY_OUT_OF_DATE/.test(text)) return { index: "out-of-date", indexError: "NS_MSG_ERROR_FOLDER_SUMMARY_OUT_OF_DATE" };
+      return { index: "error", indexError: text };
+    }
+  }
+
   function errorText(err) {
     return err && err.message ? err.message : String(err);
   }
@@ -117,7 +162,8 @@
               serverType: server.type,
               locked,
               count: safeCount(folder),
-              ...describeStore(folder)
+              ...describeStore(folder),
+              ...describeIndex(folder)
             };
           },
 
