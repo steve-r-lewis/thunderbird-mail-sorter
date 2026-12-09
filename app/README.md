@@ -1,4 +1,13 @@
-# Auto Hierarchical Sorter v3.6.21
+# Auto Hierarchical Sorter v3.6.22
+
+## Release Notes (v3.6.22)
+
+- **Out-of-date folders are now detected even when Thunderbird hides the error.** Thunderbird 161 catches its own "index out of date" error (`NS_MSG_ERROR_FOLDER_SUMMARY_OUT_OF_DATE`), logs "Failed to retrieve content of folder", and hands the add-on an empty list, so such folders looked empty. The add-on now asks Thunderbird directly (through its Repair Folder helper) whether a folder that lists nothing has an out-of-date index. If so, the folder is repaired and read again, as before.
+- **Mass guard: many out-of-date folders stop the action before it changes anything.** If more than 10 folders in one Auto-Sort, Unsort or Prune (or their Previews) are out of date at once, the action stops before planning, moving, creating or deleting anything. The Run Report and alert explain the likely causes: Thunderbird is compacting folders, or something outside Thunderbird (OneDrive, a backup tool, antivirus) changed the mail files. Wait a few minutes or restart Thunderbird, then try again. The report lists the folders concerned.
+- **New right-click item: "Repair All Folders in this Branch".** It checks every folder in the branch (protected folders included) and rebuilds the index of each one Thunderbird reports as out of date, missing or unreadable, one at a time, with progress on the toolbar button. It only rebuilds index files: no email is moved or changed. The Run Report lists the folders repaired and any it could not repair. It works on POP3 and Local Folders accounts.
+- **Prune Preview** no longer counts a folder with an out-of-date index as empty; a live Prune repairs it and checks again before deleting.
+- **A clearer test-folder refusal.** When Thunderbird refuses the test folder and the same scan found out-of-date folders, the report now says that this is the most likely cause and what to do.
+- To upgrade, install the new XPI over the old one. Do not uninstall first: uninstalling deletes your settings, aliases and undo history.
 
 ## Release Notes (v3.6.21)
 

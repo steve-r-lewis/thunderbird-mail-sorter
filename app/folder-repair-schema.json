@@ -7,7 +7,7 @@
         "name": "inspect",
         "type": "function",
         "async": true,
-        "description": "Describes a folder's mail file: whether it is a local folder, whether Thunderbird is busy with it, and whether the file holds any data.",
+        "description": "Describes a folder: whether it is a local folder, whether Thunderbird is busy with it, whether its mail file holds any data, and whether Thunderbird can open its index (ok, out-of-date, missing or error).",
         "parameters": [
           { "name": "accountId", "type": "string" },
           { "name": "path", "type": "string" }
